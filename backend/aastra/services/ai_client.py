@@ -518,11 +518,12 @@ def _mock_decide(
         qty = numbers[0]
         paid_amount = 0.0
         if "partial" in lowered or (
-            "paid" in lowered and ("udharo" in lowered or "credit" in lowered or "remaining" in lowered)
+            "paid" in lowered
+            and any(kw in lowered for kw in ("udharo", "credit", "remaining", "rest", "debt", "unpaid"))
         ):
             payment_status = "partial"
             paid_amount = numbers[1] if len(numbers) >= 2 else 0.0
-        elif any(kw in lowered for kw in ("udharo", "credit", "on tab", "pay later")):
+        elif any(kw in lowered for kw in ("udharo", "credit", "on tab", "pay later", "unpaid", "debt")):
             payment_status = "udharo"
         else:
             payment_status = "paid"
@@ -746,6 +747,41 @@ class AIClient:
             )
         return self._call_openai_compatible(message, system_context=system_context)
 
+    def _post_json_with_fallback(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        *,
+        timeout: int,
+    ) -> str:
+        """Send an OpenAI-compatible JSON request, retrying once with LLM_FALLBACK_MODEL on 429/503."""
+
+        def _post(payload: dict[str, Any]) -> str:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_bytes: bytes = resp.read()
+                return raw_bytes.decode("utf-8")
+
+        try:
+            return _post(body)
+        except urllib.error.HTTPError as exc:
+            fallback_model = self._settings.llm_fallback_model.strip()
+            if (
+                exc.code in (429, 503)
+                and fallback_model
+                and fallback_model != str(body.get("model", "")).strip()
+            ):
+                retry_body = dict(body)
+                retry_body["model"] = fallback_model
+                return _post(retry_body)
+            raise
+
     def _call_openai_compatible(self, message: str, *, system_context: str) -> ToolDecision:
         """Call a Cloud or Local OpenAI-compatible endpoint strictly as an HTTP client."""
         if self._settings.llm_provider == "cloud" and not self._settings.llm_api_key.strip():
@@ -775,34 +811,8 @@ class AIClient:
         if self._settings.llm_api_key:
             headers["Authorization"] = f"Bearer {self._settings.llm_api_key}"
 
-        def _post(body: dict[str, Any]) -> str:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(body).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw_bytes: bytes = resp.read()
-                return raw_bytes.decode("utf-8")
-
-        def _post_with_retry(body: dict[str, Any]) -> str:
-            try:
-                return _post(body)
-            except urllib.error.HTTPError as exc:
-                fallback_model = self._settings.llm_fallback_model.strip()
-                if (
-                    exc.code in (429, 503)
-                    and fallback_model
-                    and fallback_model != str(body.get("model", "")).strip()
-                ):
-                    retry_body = dict(body)
-                    retry_body["model"] = fallback_model
-                    return _post(retry_body)
-                raise
-
         try:
-            raw_data = _post_with_retry(request_body)
+            raw_data = self._post_json_with_fallback(url, headers, request_body, timeout=30)
         except urllib.error.HTTPError as exc:
             err_detail = ""
             try:
@@ -814,7 +824,9 @@ class AIClient:
                 fallback_body = dict(request_body)
                 fallback_body.pop("tool_choice", None)
                 try:
-                    raw_data = _post_with_retry(fallback_body)
+                    raw_data = self._post_json_with_fallback(
+                        url, headers, fallback_body, timeout=30
+                    )
                 except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
                     return ToolDecision(
                         tool_name=None,
@@ -950,32 +962,8 @@ class AIClient:
         if self._settings.llm_api_key:
             headers["Authorization"] = f"Bearer {self._settings.llm_api_key}"
 
-        def _post_vision(body: dict[str, Any]) -> str:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(body).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                raw_bytes: bytes = resp.read()
-                return raw_bytes.decode("utf-8")
-
         try:
-            try:
-                raw_data = _post_vision(request_body)
-            except urllib.error.HTTPError as primary_exc:
-                fallback_model = self._settings.llm_fallback_model.strip()
-                if (
-                    primary_exc.code in (429, 503)
-                    and fallback_model
-                    and fallback_model != str(request_body.get("model", "")).strip()
-                ):
-                    retry_body = dict(request_body)
-                    retry_body["model"] = fallback_model
-                    raw_data = _post_vision(retry_body)
-                else:
-                    raise
+            raw_data = self._post_json_with_fallback(url, headers, request_body, timeout=45)
         except urllib.error.HTTPError as exc:
             hint = (
                 "Check your LLM_API_KEY in backend/.env."

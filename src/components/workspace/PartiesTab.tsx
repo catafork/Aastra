@@ -21,7 +21,6 @@ interface PartiesTabProps {
     name: string;
     role: PartyRole;
     phone: string;
-    email: string;
     note: string;
     isFavorite: boolean;
   }) => Promise<void>;
@@ -53,7 +52,6 @@ export function PartiesTab({
   const [name, setName] = useState('');
   const [role, setRole] = useState<PartyRole>('Customer');
   const [phone, setPhone] = useState('');
-  const [email, setEmail] = useState('');
   const [note, setNote] = useState('');
   const [markFav, setMarkFav] = useState(false);
 
@@ -106,13 +104,11 @@ export function PartiesTab({
       name: name.trim(),
       role,
       phone: phone.trim(),
-      email: email.trim(),
       note: note.trim(),
       isFavorite: markFav,
     });
     setName('');
     setPhone('');
-    setEmail('');
     setNote('');
     setMarkFav(false);
   };

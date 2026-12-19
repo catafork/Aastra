@@ -51,6 +51,14 @@ def create_or_update_customer(
             (name,),
         ).fetchone()
         if existing is not None:
+            next_party_type = (
+                party_type if "party_type" in req.model_fields_set else str(existing["party_type"])
+            )
+            next_is_favorite = (
+                is_favorite_int
+                if "is_favorite" in req.model_fields_set
+                else int(existing["is_favorite"])
+            )
             conn.execute(
                 """
                 UPDATE customers
@@ -72,8 +80,8 @@ def create_or_update_customer(
                     address,
                     notes,
                     notes,
-                    party_type,
-                    is_favorite_int,
+                    next_party_type,
+                    next_is_favorite,
                     now_iso,
                     int(existing["id"]),
                 ),
@@ -165,8 +173,12 @@ def update_customer(
         )
         if name != old_name:
             conn.execute(
-                "UPDATE transactions SET vendor_or_customer = ? WHERE customer_id = ?",
-                (name, customer_id),
+                """
+                UPDATE transactions
+                SET vendor_or_customer = ?
+                WHERE customer_id = ? OR LOWER(TRIM(vendor_or_customer)) = LOWER(TRIM(?))
+                """,
+                (name, customer_id, old_name),
             )
             conn.execute(
                 """
@@ -266,12 +278,12 @@ def get_customers_space(db_path: Path) -> CustomersSpaceResponse:
     hud_state: HudState = "alert" if total_udharo > 0 else "idle"
     if total_udharo > 0:
         tts_text = (
-            f"You have {total_customers} customers. {customers_with_udharo} "
-            f"have unpaid Udharo totaling {format_npr_spoken(total_udharo)}."
+            f"You have {total_customers} parties. {customers_with_udharo} "
+            f"have an unpaid balance due totaling {format_npr_spoken(total_udharo)}."
         )
     else:
         tts_text = (
-            f"You have {total_customers} customers and no unpaid Udharo balances right now."
+            f"You have {total_customers} parties and no unpaid balance due right now."
         )
 
     return CustomersSpaceResponse(
@@ -400,96 +412,127 @@ def get_customer_detail(db_path: Path, customer_id: int) -> CustomerDetailRespon
     )
 
 
+def apply_customer_payment_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    customer_id: int,
+    amount: float,
+    notes: str,
+    now_iso: str,
+) -> tuple[str, float]:
+    """Validate and apply a customer balance payment inside an open SQLite transaction.
+
+    Returns ``(customer_name, new_balance)``.
+    """
+    rounded_amount = round(float(amount), 2)
+    if rounded_amount <= 0:
+        raise HTTPException(status_code=409, detail="Payment amount must be greater than zero.")
+
+    customer_row = conn.execute(
+        "SELECT * FROM customers WHERE id = ?",
+        (customer_id,),
+    ).fetchone()
+    if customer_row is None:
+        raise HTTPException(
+            status_code=404, detail=f"Customer {customer_id} was not found."
+        )
+
+    customer_name = str(customer_row["name"])
+    current_balance = round(float(customer_row["udharo_balance"]), 2)
+    if current_balance <= 0:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{customer_name} currently has no unpaid balance due to settle.",
+        )
+    if rounded_amount > current_balance:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Payment of {format_npr_spoken(rounded_amount)} exceeds {customer_name}'s balance "
+                f"due of {format_npr_spoken(current_balance)}."
+            ),
+        )
+
+    new_balance = round(current_balance - rounded_amount, 2)
+    new_total_paid = round(float(customer_row["total_paid"]) + rounded_amount, 2)
+    conn.execute(
+        """
+        UPDATE customers
+        SET udharo_balance = ?, total_paid = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (new_balance, new_total_paid, now_iso, customer_id),
+    )
+
+    clean_notes = notes.strip()
+    tx_cursor = conn.execute(
+        """
+        INSERT INTO transactions (
+            type, vendor_or_customer, customer_id, payment_status,
+            paid_amount, udharo_amount, items_json, subtotal, tax,
+            total_amount, bill_number, bill_date, bill_image_path,
+            audit_status, audit_notes, created_at
+        ) VALUES (
+            'customer_payment', ?, ?, 'paid', ?, 0.0, '[]', ?, 0.0, ?,
+            NULL, ?, NULL, 'verified', ?, ?
+        )
+        """,
+        (
+            customer_name,
+            customer_id,
+            rounded_amount,
+            rounded_amount,
+            rounded_amount,
+            business_date(),
+            clean_notes or "Customer balance payment recorded.",
+            now_iso,
+        ),
+    )
+    assert tx_cursor.lastrowid is not None
+
+    conn.execute(
+        """
+        INSERT INTO customer_ledger (
+            customer_id, transaction_id, entry_type, items_json,
+            total_amount, paid_amount, udharo_delta, balance_after,
+            notes, created_at
+        ) VALUES (?, ?, 'payment', '[]', ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            customer_id,
+            int(tx_cursor.lastrowid),
+            rounded_amount,
+            rounded_amount,
+            round(-rounded_amount, 2),
+            new_balance,
+            clean_notes or f"Payment of {format_npr_spoken(rounded_amount)}.",
+            now_iso,
+        ),
+    )
+    return customer_name, new_balance
+
+
 def record_customer_payment(
     db_path: Path, customer_id: int, req: CustomerPaymentRequest
 ) -> CustomerDetailResponse:
     """Record a direct payment inside a Customer Space atomically and return fresh detail."""
     now_iso = _utc_now_iso()
     amount = round(float(req.amount), 2)
-    note_text = req.notes.strip()
 
     with db_session(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        customer_row = conn.execute(
-            "SELECT * FROM customers WHERE id = ?",
-            (customer_id,),
-        ).fetchone()
-        if customer_row is None:
-            raise HTTPException(
-                status_code=404, detail=f"Customer {customer_id} was not found."
-            )
-
-        customer_name = str(customer_row["name"])
-        current_balance = round(float(customer_row["udharo_balance"]), 2)
-        if current_balance <= 0:
-            raise HTTPException(
-                status_code=409,
-                detail=f"{customer_name} currently has no unpaid balance due to settle.",
-            )
-        if amount > current_balance:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"Payment of {format_npr_spoken(amount)} exceeds {customer_name}'s balance "
-                    f"due of {format_npr_spoken(current_balance)}."
-                ),
-            )
-
-        new_balance = round(current_balance - amount, 2)
-        new_total_paid = round(float(customer_row["total_paid"]) + amount, 2)
-        conn.execute(
-            """
-            UPDATE customers
-            SET udharo_balance = ?, total_paid = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (new_balance, new_total_paid, now_iso, customer_id),
-        )
-
-        tx_cursor = conn.execute(
-            """
-            INSERT INTO transactions (
-                type, vendor_or_customer, customer_id, payment_status,
-                paid_amount, udharo_amount, items_json, subtotal, tax,
-                total_amount, bill_number, bill_date, bill_image_path,
-                audit_status, audit_notes, created_at
-            ) VALUES (
-                'customer_payment', ?, ?, 'paid', ?, 0.0, '[]', ?, 0.0, ?,
-                NULL, ?, NULL, 'verified', ?, ?
-            )
-            """,
-            (
-                customer_name,
-                customer_id,
-                amount,
-                amount,
-                amount,
-                business_date(),
-                note_text or "Customer balance payment recorded.",
-                now_iso,
-            ),
-        )
-        assert tx_cursor.lastrowid is not None
-
-        conn.execute(
-            """
-            INSERT INTO customer_ledger (
-                customer_id, transaction_id, entry_type, items_json,
-                total_amount, paid_amount, udharo_delta, balance_after,
-                notes, created_at
-            ) VALUES (?, ?, 'payment', '[]', ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                customer_id,
-                int(tx_cursor.lastrowid),
-                amount,
-                amount,
-                round(-amount, 2),
-                new_balance,
-                note_text or f"Payment of {format_npr_spoken(amount)}.",
-                now_iso,
-            ),
+        customer_name, new_balance = apply_customer_payment_in_tx(
+            conn,
+            customer_id=customer_id,
+            amount=amount,
+            notes=req.notes,
+            now_iso=now_iso,
         )
         sync_operational_alerts(conn)
 
-    return get_customer_detail(db_path, customer_id)
+    detail = get_customer_detail(db_path, customer_id)
+    spoken = (
+        f"Recorded a payment of {format_npr_spoken(amount)} from {customer_name}. "
+        f"Their remaining balance due is now {format_npr_spoken(new_balance)}."
+    )
+    return detail.model_copy(update={"hud_state": "success", "tts_text": sanitize_tts(spoken)})

@@ -562,9 +562,14 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
     if (!commandInput.trim() || busy || aastraThinking) return;
     if (aastraPending) { setRailError('Approve or cancel the current entry first.'); return; }
     const rawText = commandInput.trim();
+    const looksLikeQuestion =
+      rawText.endsWith('?') ||
+      /^(?:what|how|show|list|did|has|does|when|who)\b/i.test(rawText);
     const text =
-      scopedParty && !rawText.toLowerCase().includes(scopedParty.name.toLowerCase())
-        ? `Regarding ${scopedParty.name}: ${rawText}`
+      scopedParty &&
+      looksLikeQuestion &&
+      !rawText.toLowerCase().includes(scopedParty.name.toLowerCase())
+        ? `${rawText.replace(/\?+$/, '')} for ${scopedParty.name}?`
         : rawText;
     setCommandInput('');
     void runPromptThroughAastra(text);
@@ -1207,7 +1212,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                 )}
                 {aastraState.customersSummary && (
                   <span className="text-[12.5px] text-[#526370]">
-                    Open Udharo:{' '}
+                    Balance Due:{' '}
                     <strong className="font-mono text-[#101b22]">
                       Rs. {aastraState.customersSummary.total_udharo_receivable_npr.toLocaleString('en-IN')}
                     </strong>
@@ -2437,9 +2442,11 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                           </p>
                         )}
                       {'customer_udharo_before_npr' in aastraPending.diff_preview &&
-                        'customer_udharo_after_npr' in aastraPending.diff_preview && (
+                        'customer_udharo_after_npr' in aastraPending.diff_preview &&
+                        Number(aastraPending.diff_preview.customer_udharo_after_npr) !==
+                          Number(aastraPending.diff_preview.customer_udharo_before_npr) && (
                           <p>
-                            Customer Udharo:{' '}
+                            Balance Due:{' '}
                             <strong className="text-[#9a4a12] font-mono">
                               Rs.{' '}
                               {Number(

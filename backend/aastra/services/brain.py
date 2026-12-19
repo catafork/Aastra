@@ -389,8 +389,8 @@ def handle_chat_turn(
         else:
             cust_space = get_customers_space(db_path)
             reply = (
-                f"You have {cust_space.summary.total_customers} customers. "
-                f"{cust_space.summary.customers_with_udharo} have unpaid Udharo totaling "
+                f"You have {cust_space.summary.total_customers} parties. "
+                f"{cust_space.summary.customers_with_udharo} have an unpaid balance due totaling "
                 f"{format_npr(cust_space.summary.total_udharo_receivable_npr)}."
             )
             tts_text = cust_space.tts_text
@@ -567,13 +567,14 @@ def handle_chat_turn(
                     f"paid and {format_npr_spoken(udharo_amount)} as balance due. Tap confirm to save it."
                 )
             else:
+                spoken_mode = "credit" if payment_status == "udharo" else "paid cash"
                 reply = (
                     f"Ready to record {format_qty(quantity)} {matched_item['unit']} of "
                     f"{matched_item['name']} for {resolved_cust_name} ({payment_label}) "
                     f"totaling {format_npr(total_amount)}. Please confirm to apply."
                 )
                 tts_text = (
-                    f"I prepared a {payment_label.lower()} sale of {format_qty(quantity)} "
+                    f"I prepared a {spoken_mode} sale of {format_qty(quantity)} "
                     f"{matched_item['unit']} of {matched_item['name']} for {resolved_cust_name} "
                     f"totaling {format_npr_spoken(total_amount)}. Tap confirm to save it."
                 )

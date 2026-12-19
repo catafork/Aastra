@@ -23,7 +23,7 @@ from aastra.schemas import (
     PendingActionType,
 )
 from aastra.services.alerts import get_active_alerts, sync_operational_alerts
-from aastra.services.customers import get_customers_space
+from aastra.services.customers import apply_customer_payment_in_tx, get_customers_space
 from aastra.services.inventory import get_inventory_space, insert_inventory_item_in_tx
 from aastra.services.messages import send_message_in_tx
 
@@ -253,7 +253,7 @@ def _execute_log_sale(
     if payment_status == "udharo":
         return (
             f"Confirmed. Recorded {format_qty(quantity)} {unit} of {item_name} for "
-            f"{resolved_customer_name} on Credit / Balance Due for {format_npr_spoken(total_amount)}. "
+            f"{resolved_customer_name} on credit for {format_npr_spoken(total_amount)}. "
             f"{format_qty(new_qty)} {unit} remain in stock and {resolved_customer_name}'s "
             f"balance due is now {format_npr_spoken(new_udharo_balance)}."
         )
@@ -262,7 +262,7 @@ def _execute_log_sale(
             f"Confirmed. Recorded {format_qty(quantity)} {unit} of {item_name} for "
             f"{resolved_customer_name} totaling {format_npr_spoken(total_amount)}, with "
             f"{format_npr_spoken(paid_amount)} paid and {format_npr_spoken(udharo_amount)} "
-            f"recorded as Credit / Balance Due."
+            f"recorded as balance due."
         )
     return (
         f"Confirmed. Recorded paid cash sale of {format_qty(quantity)} {unit} of {item_name} "
@@ -276,89 +276,13 @@ def _execute_record_payment(
 ) -> str:
     customer_id = int(payload["customer_id"])
     amount = round(float(payload["amount"]), 2)
-    if amount <= 0:
-        raise HTTPException(status_code=409, detail="Payment amount must be greater than zero.")
-
-    customer_row = conn.execute(
-        "SELECT * FROM customers WHERE id = ?",
-        (customer_id,),
-    ).fetchone()
-    if customer_row is None:
-        raise HTTPException(status_code=404, detail="Customer was not found.")
-
-    customer_name = str(customer_row["name"])
-    current_balance = round(float(customer_row["udharo_balance"]), 2)
-    if current_balance <= 0:
-        raise HTTPException(
-            status_code=409,
-            detail=f"{customer_name} currently has no unpaid Udharo balance to settle.",
-        )
-    if amount > current_balance:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"Payment of {format_npr_spoken(amount)} exceeds {customer_name}'s unpaid "
-                f"Udharo balance of {format_npr_spoken(current_balance)}."
-            ),
-        )
-    new_balance = round(current_balance - amount, 2)
-    udharo_delta = round(-amount, 2)
-    new_total_paid = round(float(customer_row["total_paid"]) + amount, 2)
-
-    conn.execute(
-        """
-        UPDATE customers
-        SET udharo_balance = ?, total_paid = ?, updated_at = ?
-        WHERE id = ?
-        """,
-        (new_balance, new_total_paid, now_iso, customer_id),
+    customer_name, new_balance = apply_customer_payment_in_tx(
+        conn,
+        customer_id=customer_id,
+        amount=amount,
+        notes=str(payload.get("notes", "")),
+        now_iso=now_iso,
     )
-
-    tx_cursor = conn.execute(
-        """
-        INSERT INTO transactions (
-            type, vendor_or_customer, customer_id, payment_status,
-            paid_amount, udharo_amount, items_json, subtotal, tax,
-            total_amount, bill_number, bill_date, bill_image_path,
-            audit_status, audit_notes, created_at
-        ) VALUES (
-            'customer_payment', ?, ?, 'paid', ?, 0.0, '[]', ?, 0.0, ?,
-            NULL, ?, NULL, 'verified', 'Customer Udharo payment confirmed.', ?
-        )
-        """,
-        (
-            customer_name,
-            customer_id,
-            amount,
-            amount,
-            amount,
-            business_date(),
-            now_iso,
-        ),
-    )
-    assert tx_cursor.lastrowid is not None
-
-    note = str(payload.get("notes", "")).strip() or f"Udharo payment of {format_npr_spoken(amount)}."
-    conn.execute(
-        """
-        INSERT INTO customer_ledger (
-            customer_id, transaction_id, entry_type, items_json,
-            total_amount, paid_amount, udharo_delta, balance_after,
-            notes, created_at
-        ) VALUES (?, ?, 'payment', '[]', ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            customer_id,
-            int(tx_cursor.lastrowid),
-            amount,
-            amount,
-            udharo_delta,
-            new_balance,
-            note,
-            now_iso,
-        ),
-    )
-
     return (
         f"Confirmed. Recorded a payment of {format_npr_spoken(amount)} from {customer_name}. "
         f"Their remaining balance due is now {format_npr_spoken(new_balance)}."

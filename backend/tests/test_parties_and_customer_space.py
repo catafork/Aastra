@@ -128,6 +128,43 @@ def test_rename_party_preserves_favourite_history_and_balance_and_blocks_duplica
     dup = client.patch(f"/api/customers/{sita['id']}", json={"name": "nitin sharma"})
     assert dup.status_code == 409
 
+    # Upserting via POST /api/customers without party_type/is_favorite preserves existing flags.
+    ramesh = next(c for c in after_customers if c["name"] == "Ramesh Traders")
+    assert ramesh["party_type"] == "retailer"
+    assert ramesh["is_favorite"] is True
+    upsert = client.post(
+        "/api/customers",
+        json={"name": "Ramesh Traders", "notes": "Updated note only"},
+    )
+    assert upsert.status_code == 201
+    assert upsert.json()["party_type"] == "retailer"
+    assert upsert.json()["is_favorite"] is True
+
+    # Renaming a retailer also updates non-customer_id transactions (e.g. purchases/returns).
+    purchase_tx = client.post(
+        "/api/transactions",
+        json={
+            "type": "purchase",
+            "vendor_or_customer": "Ramesh Traders",
+            "description": "Wholesale restock",
+            "amount": 500.0,
+            "category_label": "Purchase",
+            "source": "Manual",
+        },
+    )
+    assert purchase_tx.status_code == 201
+    ramesh_renamed = client.patch(
+        f"/api/customers/{ramesh['id']}",
+        json={"name": "Ramesh Wholesale Hub"},
+    )
+    assert ramesh_renamed.status_code == 200
+    all_txs = client.get("/api/transactions").json()["transactions"]
+    assert any(
+        tx["id"] == purchase_tx.json()["id"]
+        and tx["vendor_or_customer"] == "Ramesh Wholesale Hub"
+        for tx in all_txs
+    )
+
 
 def test_customer_space_detail_returns_totals_order_count_and_true_item_units(
     client: TestClient,
@@ -173,6 +210,8 @@ def test_inline_payment_and_sale_inside_customer_space_update_sqlite_atomically(
     )
     assert partial_pay.status_code == 201
     after_partial = partial_pay.json()
+    assert after_partial["hud_state"] == "success"
+    assert "450 rupees" in after_partial["tts_text"].lower()
     assert after_partial["balance_due"] == 1000.0
     assert after_partial["total_paid"] == 450.0
     assert len(after_partial["payment_history"]) == 1

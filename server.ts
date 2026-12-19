@@ -983,6 +983,30 @@ app.post('/api/parties', requireAuth, async (req: AuthedRequest, res: Response) 
   }
 });
 
+interface BackendPartyDetailPayload {
+  customer: BackendCustomerSummary;
+  total_bought: number;
+  total_paid: number;
+  balance_due: number;
+  order_count: number;
+  purchase_history: unknown[];
+  payment_history: unknown[];
+  ledger: unknown[];
+}
+
+function mapBackendPartyDetail(uid: string, detail: BackendPartyDetailPayload) {
+  return {
+    party: mapBackendParty(uid, detail.customer),
+    totalBought: detail.total_bought,
+    totalPaid: detail.total_paid,
+    balanceDue: detail.balance_due,
+    orderCount: detail.order_count,
+    purchaseHistory: detail.purchase_history,
+    paymentHistory: detail.payment_history,
+    ledger: detail.ledger,
+  };
+}
+
 /** Fetch full live Customer Space detail from SQLite. */
 app.get('/api/parties/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
   const uid = req.currentUser!.id;
@@ -998,26 +1022,8 @@ app.get('/api/parties/:id', requireAuth, async (req: AuthedRequest, res: Respons
       res.status(upstream.status).json({ error: err.detail || 'Contact not found.' });
       return;
     }
-    const detail = (await upstream.json()) as {
-      customer: BackendCustomerSummary;
-      total_bought: number;
-      total_paid: number;
-      balance_due: number;
-      order_count: number;
-      purchase_history: unknown[];
-      payment_history: unknown[];
-      ledger: unknown[];
-    };
-    res.json({
-      party: mapBackendParty(uid, detail.customer),
-      totalBought: detail.total_bought,
-      totalPaid: detail.total_paid,
-      balanceDue: detail.balance_due,
-      orderCount: detail.order_count,
-      purchaseHistory: detail.purchase_history,
-      paymentHistory: detail.payment_history,
-      ledger: detail.ledger,
-    });
+    const detail = (await upstream.json()) as BackendPartyDetailPayload;
+    res.json(mapBackendPartyDetail(uid, detail));
   } catch {
     res.status(502).json({ error: 'AASTRA backend is unreachable.' });
   }
@@ -1112,26 +1118,8 @@ app.post('/api/parties/:id/payments', requireAuth, async (req: AuthedRequest, re
       res.status(upstream.status).json({ error: err.detail || 'Could not record payment.' });
       return;
     }
-    const detail = (await upstream.json()) as {
-      customer: BackendCustomerSummary;
-      total_bought: number;
-      total_paid: number;
-      balance_due: number;
-      order_count: number;
-      purchase_history: unknown[];
-      payment_history: unknown[];
-      ledger: unknown[];
-    };
-    res.status(201).json({
-      party: mapBackendParty(uid, detail.customer),
-      totalBought: detail.total_bought,
-      totalPaid: detail.total_paid,
-      balanceDue: detail.balance_due,
-      orderCount: detail.order_count,
-      purchaseHistory: detail.purchase_history,
-      paymentHistory: detail.payment_history,
-      ledger: detail.ledger,
-    });
+    const detail = (await upstream.json()) as BackendPartyDetailPayload;
+    res.status(201).json(mapBackendPartyDetail(uid, detail));
   } catch {
     res.status(502).json({ error: 'AASTRA backend is unreachable.' });
   }

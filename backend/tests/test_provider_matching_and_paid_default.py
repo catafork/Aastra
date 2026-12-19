@@ -200,6 +200,8 @@ def test_paid_by_default_without_udharo_and_explicit_credit_or_partial_payment(
 
     paid_confirm = client.post(f"/api/actions/{paid_action['id']}/confirm").json()
     assert "udharo" not in paid_confirm["tts_text"].lower()
+    assert "/" not in paid_stage["tts_text"] and "(" not in paid_stage["tts_text"]
+    assert "/" not in paid_confirm["tts_text"] and "(" not in paid_confirm["tts_text"]
 
     nitin_after_paid = client.get(f"/api/customers/{nitin['id']}").json()
     assert nitin_after_paid["balance_due"] == 0.0
@@ -220,6 +222,7 @@ def test_paid_by_default_without_udharo_and_explicit_credit_or_partial_payment(
 
     credit_confirm = client.post(f"/api/actions/{credit_action['id']}/confirm").json()
     assert "udharo" not in credit_confirm["tts_text"].lower()
+    assert "/" not in credit_confirm["tts_text"]
     assert "balance due" in credit_confirm["tts_text"].lower() or "credit" in credit_confirm["tts_text"].lower()
 
     # 3. Explicit partial payment ("paid Rs. 500 rest on credit") -> 5 * 350 = 1750, paid 500, due 1250

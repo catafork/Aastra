@@ -285,14 +285,7 @@ def local_command(
             maxsplit=1,
             flags=re.IGNORECASE,
         )[0].strip(" ,")
-        unit_match = re.match(rf"^({UNITS})\s+(?:of\s+)?(.+)$", product, re.IGNORECASE)
-        if unit_match:
-            spoken_unit: str | None = unit_match.group(1)
-            query = unit_match.group(2)
-        else:
-            query, spoken_unit = _strip_container_and_trailing_unit(product)
-        query = re.sub(r"^(?:of\s+)+", "", query, flags=re.IGNORECASE)
-        query = re.sub(r"\s+from\s+(?:us|me)$", "", query, flags=re.IGNORECASE).strip(" ,")
+        query, spoken_unit = _strip_container_and_trailing_unit(product)
         matches = candidates(items, query)
         if len(matches) != 1:
             if matches:
@@ -312,9 +305,11 @@ def local_command(
             if spoken_key != stored:
                 if spoken_key == "dozen" and stored in _COUNTABLE_UNITS:
                     qty *= 12
-                elif spoken_key in _CONTAINER_FILLER_UNITS:
-                    # Strip generic container/filler phrasing (e.g. "packets of", "pieces of",
-                    # "boxes of", "bottles of", "packs of", "units of") while preserving the item's true unit.
+                elif spoken_key == "piece" or (
+                    spoken_key in _CONTAINER_FILLER_UNITS and stored in _COUNTABLE_UNITS
+                ):
+                    # Strip generic container/filler phrasing (e.g. "units of", "pieces of",
+                    # "packets of", "boxes of") while preserving the item's true SQLite unit.
                     pass
                 else:
                     return clarify(
