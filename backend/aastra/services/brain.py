@@ -28,7 +28,7 @@ from aastra.schemas import (
     PaymentStatus,
     PendingActionResponse,
 )
-from aastra.services.actions import confirm_pending_action, stage_pending_action
+from aastra.services.actions import execute_action_immediately, stage_pending_action
 from aastra.services.ai_client import AIClient
 from aastra.services.alerts import get_active_alerts
 from aastra.services.commands import candidates, local_command
@@ -366,14 +366,25 @@ def _record_chat_history(
         )
 
 
-def _auto_execute_staged_action(
-    db_path: Path, staged: PendingActionResponse
+def _auto_execute_action(
+    db_path: Path,
+    *,
+    action_type: Any,
+    summary_text: str,
+    payload: dict[str, Any],
+    diff_preview: dict[str, Any],
 ) -> tuple[bool, int | None, Any, str | None, HudState]:
-    """Immediately execute a clear, unambiguous write action for Smart Hybrid flow."""
-    resolved = confirm_pending_action(db_path, staged.id)
+    """Execute a clear, unambiguous write action in a single atomic SQLite transaction."""
+    resolved = execute_action_immediately(
+        db_path,
+        action_type=action_type,
+        summary_text=summary_text,
+        payload=payload,
+        diff_preview=diff_preview,
+    )
     return (
         True,
-        staged.id,
+        resolved.action.id,
         resolved.dashboard_state,
         resolved.tts_text,
         resolved.hud_state,
@@ -460,35 +471,34 @@ def handle_chat_turn(
                 p_status = cast(PaymentStatus, str(pending_price.get("payment_status", "paid")))
                 total_amt = line_total(qty, replied_price)
                 paid_amt = total_amt if p_status == "paid" else (0.0 if p_status == "udharo" else float(pending_price.get("paid_amount", 0.0)))
-                staged = stage_pending_action(
-                    db_path,
-                    action_type="log_sale",
-                    summary_text=(
-                        f"Log {p_status} sale: {format_qty(qty)} {target_item['unit']} of "
-                        f"{target_item['name']} to {pending_price['customer_name']} for {format_npr(total_amt)}"
-                    ),
-                    payload={
-                        "customer_name": pending_price["customer_name"],
-                        "inventory_id": int(target_item["id"]),
-                        "quantity": qty,
-                        "unit_price": replied_price,
-                        "unit": target_item["unit"],
-                        "item_name": target_item["name"],
-                        "payment_status": p_status,
-                        "paid_amount": paid_amt,
-                    },
-                    diff_preview={
-                        "customer_name": pending_price["customer_name"],
-                        "item_name": target_item["name"],
-                        "quantity": qty,
-                        "unit": target_item["unit"],
-                        "unit_price_npr": replied_price,
-                        "total_amount_npr": total_amt,
-                        "payment_status": p_status,
-                    },
-                )
                 auto_executed, undo_action_id, dashboard_state, resolved_tts, hud_state = (
-                    _auto_execute_staged_action(db_path, staged)
+                    _auto_execute_action(
+                        db_path,
+                        action_type="log_sale",
+                        summary_text=(
+                            f"Log {p_status} sale: {format_qty(qty)} {target_item['unit']} of "
+                            f"{target_item['name']} to {pending_price['customer_name']} for {format_npr(total_amt)}"
+                        ),
+                        payload={
+                            "customer_name": pending_price["customer_name"],
+                            "inventory_id": int(target_item["id"]),
+                            "quantity": qty,
+                            "unit_price": replied_price,
+                            "unit": target_item["unit"],
+                            "item_name": target_item["name"],
+                            "payment_status": p_status,
+                            "paid_amount": paid_amt,
+                        },
+                        diff_preview={
+                            "customer_name": pending_price["customer_name"],
+                            "item_name": target_item["name"],
+                            "quantity": qty,
+                            "unit": target_item["unit"],
+                            "unit_price_npr": replied_price,
+                            "total_amount_npr": total_amt,
+                            "payment_status": p_status,
+                        },
+                    )
                 )
                 reply = (
                     f"Set selling price of {target_item['name']} to {format_npr(replied_price)}. "
@@ -873,15 +883,14 @@ def handle_chat_turn(
                     "payment_status": payment_status,
                     "paid_amount": paid_amount,
                 }
-                staged = stage_pending_action(
-                    db_path,
-                    action_type="log_sale",
-                    summary_text=summary_text,
-                    payload=payload,
-                    diff_preview=diff_preview,
-                )
                 auto_executed, undo_action_id, dashboard_state, resolved_tts, hud_state = (
-                    _auto_execute_staged_action(db_path, staged)
+                    _auto_execute_action(
+                        db_path,
+                        action_type="log_sale",
+                        summary_text=summary_text,
+                        payload=payload,
+                        diff_preview=diff_preview,
+                    )
                 )
                 reply = (
                     f"Recorded {payment_label} sale: {format_qty(quantity)} {matched_item['unit']} of "
@@ -919,15 +928,14 @@ def handle_chat_turn(
                 "customer_id": int(matched_cust["id"]),
                 "amount": amount,
             }
-            staged = stage_pending_action(
-                db_path,
-                action_type="record_payment",
-                summary_text=summary_text,
-                payload=payload,
-                diff_preview=diff_preview,
-            )
             auto_executed, undo_action_id, dashboard_state, resolved_tts, hud_state = (
-                _auto_execute_staged_action(db_path, staged)
+                _auto_execute_action(
+                    db_path,
+                    action_type="record_payment",
+                    summary_text=summary_text,
+                    payload=payload,
+                    diff_preview=diff_preview,
+                )
             )
             reply = (
                 f"Recorded payment of {format_npr(amount)} from {matched_cust['name']}. "
@@ -968,15 +976,14 @@ def handle_chat_turn(
                 "quantity_after": target_qty,
                 "unit": matched_item["unit"],
             }
-            staged = stage_pending_action(
-                db_path,
-                action_type="update_stock",
-                summary_text=summary_text,
-                payload=payload,
-                diff_preview=diff_preview,
-            )
             auto_executed, undo_action_id, dashboard_state, resolved_tts, hud_state = (
-                _auto_execute_staged_action(db_path, staged)
+                _auto_execute_action(
+                    db_path,
+                    action_type="update_stock",
+                    summary_text=summary_text,
+                    payload=payload,
+                    diff_preview=diff_preview,
+                )
             )
             reply = (
                 f"Updated {matched_item['name']} stock from {format_qty(current_qty)} "

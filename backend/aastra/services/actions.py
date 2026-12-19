@@ -777,6 +777,107 @@ def _build_dashboard_snapshot(db_path: Path) -> DashboardStateSnapshot:
     )
 
 
+def _recalculate_customer_from_ledger(conn: sqlite3.Connection, customer_id: int, now_iso: str) -> None:
+    """Recompute customer running balance_after and aggregate totals from remaining ledger rows."""
+    rows = conn.execute(
+        """
+        SELECT id, entry_type, total_amount, paid_amount, udharo_delta
+        FROM customer_ledger
+        WHERE customer_id = ?
+        ORDER BY id ASC
+        """,
+        (customer_id,),
+    ).fetchall()
+    running_balance = 0.0
+    total_purchases = 0.0
+    total_paid = 0.0
+    for row in rows:
+        entry_type = str(row["entry_type"])
+        amt = float(row["total_amount"] or 0.0)
+        paid = float(row["paid_amount"] or 0.0)
+        delta = float(row["udharo_delta"] or 0.0)
+        running_balance = max(0.0, round(running_balance + delta, 2))
+        if entry_type.startswith("sale_"):
+            total_purchases = round(total_purchases + amt, 2)
+        total_paid = round(total_paid + paid, 2)
+        conn.execute(
+            "UPDATE customer_ledger SET balance_after = ? WHERE id = ?",
+            (running_balance, int(row["id"])),
+        )
+    conn.execute(
+        """
+        UPDATE customers
+        SET udharo_balance = ?, total_purchases = ?, total_paid = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (running_balance, total_purchases, total_paid, now_iso, customer_id),
+    )
+
+
+def execute_action_immediately(
+    db_path: Path,
+    *,
+    action_type: PendingActionType,
+    summary_text: str,
+    payload: dict[str, Any],
+    diff_preview: dict[str, Any],
+) -> ActionResolutionResponse:
+    """Stage and execute a Smart Hybrid action in a single atomic SQLite transaction."""
+    now_iso = _utc_now_iso()
+    with db_session(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.execute(
+            """
+            INSERT INTO pending_actions (
+                action_type, summary_text, payload_json, diff_preview_json,
+                undo_meta_json, status, created_at, resolved_at
+            ) VALUES (?, ?, ?, ?, '{}', 'pending', ?, NULL)
+            """,
+            (
+                action_type,
+                summary_text,
+                json.dumps(payload),
+                json.dumps(diff_preview),
+                now_iso,
+            ),
+        )
+        assert cursor.lastrowid is not None
+        action_id = int(cursor.lastrowid)
+
+        undo_meta: dict[str, Any] = {}
+        if action_type == "log_sale":
+            spoken, undo_meta = _execute_log_sale(conn, payload, now_iso)
+        elif action_type == "record_payment":
+            spoken, undo_meta = _execute_record_payment(conn, payload, now_iso)
+        elif action_type == "update_stock":
+            spoken, undo_meta = _execute_update_stock(conn, payload, now_iso)
+        else:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Action type '{action_type}' cannot be auto-executed.",
+            )
+
+        conn.execute(
+            "UPDATE pending_actions SET status = 'confirmed', undo_meta_json = ?, resolved_at = ? WHERE id = ?",
+            (json.dumps(undo_meta), now_iso, action_id),
+        )
+        sync_operational_alerts(conn)
+        updated_row = conn.execute(
+            "SELECT * FROM pending_actions WHERE id = ?",
+            (action_id,),
+        ).fetchone()
+        assert updated_row is not None
+        action_model = _row_to_pending_action(updated_row)
+
+    return ActionResolutionResponse(
+        status="confirmed",
+        action=action_model,
+        dashboard_state=_build_dashboard_snapshot(db_path),
+        hud_state="success",
+        tts_text=sanitize_tts(spoken),
+    )
+
+
 def undo_confirmed_action(db_path: Path, action_id: int) -> ActionResolutionResponse:
     """Atomically reverse a previously confirmed action (sale, payment, or stock update)."""
     now_iso = _utc_now_iso()
@@ -818,9 +919,7 @@ def undo_confirmed_action(db_path: Path, action_id: int) -> ActionResolutionResp
             inv_id = meta.get("inventory_id")
             stock_delta = float(meta.get("stock_delta", 0.0))
             customer_id = meta.get("customer_id")
-            udharo_amount = round(float(meta.get("udharo_amount", 0.0)), 2)
-            total_amount = round(float(meta.get("total_amount", 0.0)), 2)
-            paid_amount = round(float(meta.get("paid_amount", 0.0)), 2)
+            customer_created = bool(meta.get("customer_created", False))
             item_name = str(meta.get("item_name") or "item")
 
             if inv_id is not None and stock_delta != 0:
@@ -831,30 +930,25 @@ def undo_confirmed_action(db_path: Path, action_id: int) -> ActionResolutionResp
 
             if tx_id is not None:
                 conn.execute("DELETE FROM customer_ledger WHERE transaction_id = ?", (int(tx_id),))
-                if customer_id is not None and udharo_amount != 0:
-                    conn.execute(
-                        "UPDATE customer_ledger SET balance_after = round(balance_after - ?, 2) "
-                        "WHERE customer_id = ? AND transaction_id > ?",
-                        (udharo_amount, int(customer_id), int(tx_id)),
-                    )
                 conn.execute("DELETE FROM transactions WHERE id = ?", (int(tx_id),))
 
             if customer_id is not None:
-                c_row = conn.execute(
-                    "SELECT * FROM customers WHERE id = ?", (int(customer_id),)
+                remaining_ledger = conn.execute(
+                    "SELECT COUNT(*) AS c FROM customer_ledger WHERE customer_id = ?",
+                    (int(customer_id),),
                 ).fetchone()
-                if c_row is not None:
-                    new_udharo = max(0.0, round(float(c_row["udharo_balance"]) - udharo_amount, 2))
-                    new_purchases = max(0.0, round(float(c_row["total_purchases"]) - total_amount, 2))
-                    new_paid = max(0.0, round(float(c_row["total_paid"]) - paid_amount, 2))
-                    conn.execute(
-                        """
-                        UPDATE customers
-                        SET udharo_balance = ?, total_purchases = ?, total_paid = ?, updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (new_udharo, new_purchases, new_paid, now_iso, int(customer_id)),
-                    )
+                remaining_tx = conn.execute(
+                    "SELECT COUNT(*) AS c FROM transactions WHERE customer_id = ?",
+                    (int(customer_id),),
+                ).fetchone()
+                if (
+                    customer_created
+                    and (remaining_ledger["c"] if remaining_ledger else 0) == 0
+                    and (remaining_tx["c"] if remaining_tx else 0) == 0
+                ):
+                    conn.execute("DELETE FROM customers WHERE id = ?", (int(customer_id),))
+                else:
+                    _recalculate_customer_from_ledger(conn, int(customer_id), now_iso)
             spoken = f"Undone. Reversed sale of {item_name} and restored stock and ledger totals."
 
         elif action_type == "record_payment":
@@ -866,31 +960,12 @@ def undo_confirmed_action(db_path: Path, action_id: int) -> ActionResolutionResp
 
             if tx_id is not None:
                 conn.execute("DELETE FROM customer_ledger WHERE transaction_id = ?", (int(tx_id),))
-                if customer_id is not None:
-                    conn.execute(
-                        "UPDATE customer_ledger SET balance_after = round(balance_after + ?, 2) "
-                        "WHERE customer_id = ? AND transaction_id > ?",
-                        (amount, int(customer_id), int(tx_id)),
-                    )
                 conn.execute("DELETE FROM transactions WHERE id = ?", (int(tx_id),))
             elif ledger_id is not None:
                 conn.execute("DELETE FROM customer_ledger WHERE id = ?", (int(ledger_id),))
 
             if customer_id is not None:
-                c_row = conn.execute(
-                    "SELECT * FROM customers WHERE id = ?", (int(customer_id),)
-                ).fetchone()
-                if c_row is not None:
-                    new_udharo = round(float(c_row["udharo_balance"]) + amount, 2)
-                    new_paid = max(0.0, round(float(c_row["total_paid"]) - amount, 2))
-                    conn.execute(
-                        """
-                        UPDATE customers
-                        SET udharo_balance = ?, total_paid = ?, updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (new_udharo, new_paid, now_iso, int(customer_id)),
-                    )
+                _recalculate_customer_from_ledger(conn, int(customer_id), now_iso)
             spoken = f"Undone. Reversed payment of {format_npr_spoken(amount)} from {customer_name}."
 
         elif action_type == "update_stock":

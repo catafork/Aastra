@@ -348,3 +348,16 @@ test('COGS-aware estimated profit separates stock purchases from operating expen
   assert.equal(totals.estimatedProfit, 150); // 1200 - 950 - 100 (purchase excluded from profit)
   assert.equal(totals.netCashFlow, -1200); // (500 + 400) - (2000 + 100)
 });
+
+test('sales return reverses both net sales and COGS with exact paisa precision', () => {
+  const common = { date: '2026-12-20', source: 'Manual' as const, description: 'Test' };
+  const totals = computeAccountingTotals([
+    { ...common, id: '1', category: 'Sale', amount: 250.5, paidAmount: 250.5, cogs: 180.25 },
+    { ...common, id: '2', category: 'Sales Return', amount: 50.25, paidAmount: 50.25, cogs: 36.1 },
+    { ...common, id: '3', category: 'Purchase Return', amount: 40.0, paidAmount: 40.0 },
+  ]);
+  assert.equal(totals.netSales, 200.25);
+  assert.equal(totals.cogs, 144.15);
+  assert.equal(totals.estimatedProfit, 56.1); // 200.25 - 144.15
+  assert.equal(totals.netCashFlow, 240.25); // (250.5 + 40.0) - 50.25
+});

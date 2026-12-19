@@ -147,6 +147,9 @@ export interface AastraLoanReadiness {
   record_hygiene_score: number;
   eligible_credit_npr: number;
   net_profit: number;
+  estimated_profit?: number;
+  net_sales?: number;
+  net_cash_flow?: number;
   total_revenue: number;
   total_expenses: number;
   inventory_asset_value: number;

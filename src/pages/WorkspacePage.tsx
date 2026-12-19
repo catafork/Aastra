@@ -1359,7 +1359,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                   <span>
                     Estimated Profit:{' '}
                     <strong className="font-mono text-[#1c5e3a]">
-                      Rs. {aastraState.loanReadiness.net_profit.toLocaleString('en-IN')}
+                      Rs. {(aastraState.loanReadiness.estimated_profit ?? aastraState.loanReadiness.net_profit).toLocaleString('en-IN')}
                     </strong>
                   </span>
                   <span>

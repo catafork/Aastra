@@ -348,8 +348,12 @@ def _to_paisa(amount: float) -> int:
     return int(round(float(amount or 0.0) * 100))
 
 
-def _row_cogs_paisa(row: sqlite3.Row) -> int:
-    """Read stored COGS on a transaction row, falling back to items_json unit_cost * qty."""
+def _row_cogs_paisa(
+    row: sqlite3.Row,
+    inv_cost_by_id: dict[int, float] | None = None,
+    inv_cost_by_name: dict[str, float] | None = None,
+) -> int:
+    """Read stored COGS on a transaction row, falling back to items_json or current inventory unit_cost."""
     keys = row.keys()
     stored = float(row["cost_of_goods_sold"] or 0.0) if "cost_of_goods_sold" in keys else 0.0
     if stored > 0:
@@ -371,70 +375,84 @@ def _row_cogs_paisa(row: sqlite3.Row) -> int:
             uc = float(entry.get("unit_cost", 0.0))
         except (TypeError, ValueError):
             continue
+        if uc <= 0 and qty > 0:
+            inv_id = entry.get("inventory_id")
+            if inv_cost_by_id and inv_id is not None:
+                try:
+                    uc = float(inv_cost_by_id.get(int(inv_id), 0.0))
+                except (TypeError, ValueError):
+                    uc = 0.0
+            if uc <= 0 and inv_cost_by_name:
+                uc = float(inv_cost_by_name.get(str(entry.get("name", "")).strip().lower(), 0.0))
         if uc > 0 and qty > 0:
             total_paisa += _to_paisa(qty * uc)
     return total_paisa
 
 
-def compute_financial_kpis(rows: Sequence[sqlite3.Row]) -> dict[str, float]:
+def compute_financial_kpis(
+    rows: Sequence[sqlite3.Row],
+    *,
+    inv_cost_by_id: dict[int, float] | None = None,
+    inv_cost_by_name: dict[str, float] | None = None,
+) -> dict[str, float]:
     """Compute exact integer-paisa shop-owner accounting KPIs from transaction rows."""
-    sales_p = 0
-    sales_returns_p = 0
-    purchases_p = 0
-    purchase_returns_p = 0
-    operating_expenses_p = 0
-    other_income_p = 0
-    cogs_p = 0
-    cash_in_p = 0
-    cash_out_p = 0
+    sales_paisa = 0
+    sales_returns_paisa = 0
+    purchases_paisa = 0
+    purchase_returns_paisa = 0
+    operating_expenses_paisa = 0
+    other_income_paisa = 0
+    cogs_paisa = 0
+    cash_in_paisa = 0
+    cash_out_paisa = 0
 
     for row in rows:
         keys = row.keys()
         tx_type = str(row["type"])
         notes = str(row["audit_notes"] or "")
-        total_p = _to_paisa(float(row["total_amount"] or 0.0))
-        paid_p = _to_paisa(float(row["paid_amount"])) if "paid_amount" in keys else total_p
+        total_paisa = _to_paisa(float(row["total_amount"] or 0.0))
+        paid_paisa = _to_paisa(float(row["paid_amount"])) if "paid_amount" in keys else total_paisa
 
         if notes.startswith("[Sales Return]"):
-            sales_returns_p += total_p
-            cogs_p -= _row_cogs_paisa(row)
-            cash_out_p += paid_p
+            sales_returns_paisa += total_paisa
+            cogs_paisa -= _row_cogs_paisa(row, inv_cost_by_id, inv_cost_by_name)
+            cash_out_paisa += paid_paisa
         elif notes.startswith("[Purchase Return]"):
-            purchase_returns_p += total_p
-            cash_in_p += paid_p
+            purchase_returns_paisa += total_paisa
+            cash_in_paisa += paid_paisa
         elif notes.startswith("[Other Income]"):
-            other_income_p += total_p
-            cash_in_p += paid_p
+            other_income_paisa += total_paisa
+            cash_in_paisa += paid_paisa
         elif tx_type == "sale":
-            sales_p += total_p
-            cogs_p += _row_cogs_paisa(row)
-            cash_in_p += paid_p
+            sales_paisa += total_paisa
+            cogs_paisa += _row_cogs_paisa(row, inv_cost_by_id, inv_cost_by_name)
+            cash_in_paisa += paid_paisa
         elif tx_type == "customer_payment":
-            cash_in_p += paid_p
+            cash_in_paisa += paid_paisa
         elif tx_type == "purchase":
-            purchases_p += total_p
-            cash_out_p += paid_p
+            purchases_paisa += total_paisa
+            cash_out_paisa += paid_paisa
         elif tx_type == "expense":
-            operating_expenses_p += total_p
-            cash_out_p += paid_p
+            operating_expenses_paisa += total_paisa
+            cash_out_paisa += paid_paisa
 
-    net_sales_p = sales_p - sales_returns_p
-    net_purchases_p = purchases_p - purchase_returns_p
-    net_cash_flow_p = cash_in_p - cash_out_p
-    estimated_profit_p = net_sales_p - cogs_p - operating_expenses_p
-    total_revenue_p = net_sales_p + other_income_p
-    total_expenses_p = net_purchases_p + operating_expenses_p
+    net_sales_paisa = sales_paisa - sales_returns_paisa
+    net_purchases_paisa = purchases_paisa - purchase_returns_paisa
+    net_cash_flow_paisa = cash_in_paisa - cash_out_paisa
+    estimated_profit_paisa = net_sales_paisa - cogs_paisa - operating_expenses_paisa
+    total_revenue_paisa = net_sales_paisa + other_income_paisa
+    total_expenses_paisa = net_purchases_paisa + operating_expenses_paisa
 
     return {
-        "net_sales_npr": round(net_sales_p / 100.0, 2),
-        "purchases_npr": round(net_purchases_p / 100.0, 2),
-        "operating_expenses_npr": round(operating_expenses_p / 100.0, 2),
-        "other_income_npr": round(other_income_p / 100.0, 2),
-        "cost_of_goods_sold_npr": round(cogs_p / 100.0, 2),
-        "net_cash_flow_npr": round(net_cash_flow_p / 100.0, 2),
-        "estimated_profit_npr": round(estimated_profit_p / 100.0, 2),
-        "total_revenue_npr": round(total_revenue_p / 100.0, 2),
-        "total_expenses_npr": round(total_expenses_p / 100.0, 2),
+        "net_sales_npr": round(net_sales_paisa / 100.0, 2),
+        "purchases_npr": round(net_purchases_paisa / 100.0, 2),
+        "operating_expenses_npr": round(operating_expenses_paisa / 100.0, 2),
+        "other_income_npr": round(other_income_paisa / 100.0, 2),
+        "cost_of_goods_sold_npr": round(cogs_paisa / 100.0, 2),
+        "net_cash_flow_npr": round(net_cash_flow_paisa / 100.0, 2),
+        "estimated_profit_npr": round(estimated_profit_paisa / 100.0, 2),
+        "total_revenue_npr": round(total_revenue_paisa / 100.0, 2),
+        "total_expenses_npr": round(total_expenses_paisa / 100.0, 2),
     }
 
 
@@ -467,6 +485,9 @@ def get_transactions_space(
             ORDER BY created_at DESC, id DESC
             """
         ).fetchall()
+        inv_costs = conn.execute("SELECT id, name, unit_cost FROM inventory").fetchall()
+        inv_cost_by_id = {int(r["id"]): float(r["unit_cost"]) for r in inv_costs}
+        inv_cost_by_name = {str(r["name"]).strip().lower(): float(r["unit_cost"]) for r in inv_costs}
         inv_row = conn.execute(
             "SELECT COALESCE(SUM(quantity * unit_cost), 0.0) AS asset_value FROM inventory"
         ).fetchone()
@@ -474,7 +495,9 @@ def get_transactions_space(
             "SELECT COALESCE(SUM(udharo_balance), 0.0) AS receivables FROM customers"
         ).fetchone()
 
-    kpis = compute_financial_kpis(all_rows)
+    kpis = compute_financial_kpis(
+        all_rows, inv_cost_by_id=inv_cost_by_id, inv_cost_by_name=inv_cost_by_name
+    )
     total_revenue = kpis["total_revenue_npr"]
     total_expenses = kpis["total_expenses_npr"]
     net_profit = kpis["estimated_profit_npr"]
@@ -797,6 +820,9 @@ def get_loan_readiness_report(db_path: Path) -> LoanReadinessResponse:
             FROM transactions
             """
         ).fetchall()
+        inv_costs = conn.execute("SELECT id, name, unit_cost FROM inventory").fetchall()
+        inv_cost_by_id = {int(r["id"]): float(r["unit_cost"]) for r in inv_costs}
+        inv_cost_by_name = {str(r["name"]).strip().lower(): float(r["unit_cost"]) for r in inv_costs}
         inv_row = conn.execute(
             """
             SELECT COALESCE(SUM(quantity * unit_cost), 0.0) AS asset_value
@@ -819,7 +845,9 @@ def get_loan_readiness_report(db_path: Path) -> LoanReadinessResponse:
             """
         ).fetchone()
 
-    kpis = compute_financial_kpis(tx_rows)
+    kpis = compute_financial_kpis(
+        tx_rows, inv_cost_by_id=inv_cost_by_id, inv_cost_by_name=inv_cost_by_name
+    )
     total_revenue = kpis["total_revenue_npr"]
     total_expenses = kpis["total_expenses_npr"]
     net_profit = kpis["estimated_profit_npr"]
