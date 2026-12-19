@@ -549,10 +549,10 @@ def _execute_record_bill(
                     )
             decisions_by_name[dec_name] = dec
 
-    # Apply Smart Split matched stock increments first and track movements for clean deletion.
+    # Apply Smart Split matched stock increments first and attach movements onto line items.
     matched_updates = payload.get("matched_stock_updates")
     updated_sku_count = 0
-    stock_movements: list[dict[str, Any]] = []
+    matched_by_name: dict[str, tuple[int, float]] = {}
     if isinstance(matched_updates, list):
         for upd in matched_updates:
             if not isinstance(upd, dict):
@@ -562,7 +562,7 @@ def _execute_record_bill(
             if delta <= 0:
                 continue
             inv_row = conn.execute(
-                "SELECT id, quantity FROM inventory WHERE id = ?",
+                "SELECT id, quantity, name FROM inventory WHERE id = ?",
                 (inv_id,),
             ).fetchone()
             if inv_row is None:
@@ -572,14 +572,22 @@ def _execute_record_bill(
                 "UPDATE inventory SET quantity = ?, updated_at = ? WHERE id = ?",
                 (new_qty, now_iso, inv_id),
             )
-            stock_movements.append(
-                {
-                    "inventory_id": inv_id,
-                    "stock_delta": delta,
-                    "created_by_bill": False,
-                }
-            )
+            matched_by_name[str(inv_row["name"]).strip().lower()] = (inv_id, delta)
             updated_sku_count += 1
+
+    # Attach matched inventory_id/stock_delta onto the first matching bill line item.
+    attached_matched_ids: set[int] = set()
+    for line in items_list:
+        line_key = str(line.get("name") or "").strip().lower()
+        for inv_name_key, (inv_id, delta) in matched_by_name.items():
+            if inv_id in attached_matched_ids:
+                continue
+            if line_key == inv_name_key or inv_name_key in line_key or line_key in inv_name_key:
+                line["inventory_id"] = inv_id
+                line["stock_delta"] = delta
+                line["created_by_bill"] = False
+                attached_matched_ids.add(inv_id)
+                break
 
     # Handle opted-in unmatched items -> Add to Stock (Expense Only creates no SKU).
     unmatched_items = payload.get("unmatched_items")
@@ -612,13 +620,7 @@ def _execute_record_bill(
                     "UPDATE inventory SET quantity = ?, unit_cost = ?, selling_price = ?, updated_at = ? WHERE id = ?",
                     (new_qty, u_cost, u_selling_price, now_iso, inv_id),
                 )
-                stock_movements.append(
-                    {
-                        "inventory_id": inv_id,
-                        "stock_delta": u_qty,
-                        "created_by_bill": False,
-                    }
-                )
+                created_flag = False
             else:
                 sku = _generate_bill_sku(conn, u_name)
                 cursor = conn.execute(
@@ -644,18 +646,16 @@ def _execute_record_bill(
                     ),
                 )
                 inv_id = int(cursor.lastrowid or 0)
-                stock_movements.append(
-                    {
-                        "inventory_id": inv_id,
-                        "stock_delta": u_qty,
-                        "created_by_bill": True,
-                    }
-                )
+                created_flag = True
+
+            for line in items_list:
+                if str(line.get("name") or "").strip().lower() == u_name.lower() and "inventory_id" not in line:
+                    line["inventory_id"] = inv_id
+                    line["stock_delta"] = u_qty
+                    line["created_by_bill"] = created_flag
+                    break
             added_sku_count += 1
 
-    # Record stock movements on items_json so clean bill deletion reverses stock atomically.
-    if stock_movements:
-        items_list.extend(stock_movements)
     items_json = json.dumps(items_list)
 
     bill_image_path = (

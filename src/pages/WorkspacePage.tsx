@@ -434,18 +434,25 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
     }
   };
 
+  const defaultUnmatchedDecision = (unitPrice: number) => ({
+    action: 'expense_only' as const,
+    sellingPrice: unitPrice > 0 ? String(Math.ceil(unitPrice * 1.2)) : '',
+  });
+
   const handleConfirmAastraPending = async () => {
     if (!aastraPending) return;
-    const decisions =
-      lastBillReport?.smart_split.unmatched_items.map((item) => {
-        const dec = unmatchedDecisions[item.name];
-        const action = dec?.action ?? 'expense_only';
-        return {
-          name: item.name,
-          action,
-          selling_price: action === 'add_to_stock' ? Number(dec?.sellingPrice ?? 0) : undefined,
-        };
-      }) ?? [];
+    const isBillConfirm = aastraPending.action_type === 'record_bill' && lastBillReport !== null;
+    const decisions = isBillConfirm
+      ? lastBillReport.smart_split.unmatched_items.map((item) => {
+          const dec = unmatchedDecisions[item.name];
+          const action = dec?.action ?? 'expense_only';
+          return {
+            name: item.name,
+            action,
+            selling_price: action === 'add_to_stock' ? Number(dec?.sellingPrice ?? 0) : undefined,
+          };
+        })
+      : [];
     const invalidItem = decisions.find(
       (d) => d.action === 'add_to_stock' && (!d.selling_price || d.selling_price <= 0)
     );
@@ -532,8 +539,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
         { action: 'expense_only' | 'add_to_stock'; sellingPrice: string }
       > = {};
       for (const item of res.smart_split.unmatched_items) {
-        const suggested = item.unit_price > 0 ? String(Math.ceil(item.unit_price * 1.2)) : '';
-        initialDecisions[item.name] = { action: 'expense_only', sellingPrice: suggested };
+        initialDecisions[item.name] = defaultUnmatchedDecision(item.unit_price);
       }
       setUnmatchedDecisions(initialDecisions);
       setAastraPending(res.pending_action);
@@ -2631,11 +2637,9 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                                 Unmatched items (choose per item):
                               </p>
                               {lastBillReport.smart_split.unmatched_items.map((u) => {
-                                const dec = unmatchedDecisions[u.name] ?? {
-                                  action: 'expense_only' as const,
-                                  sellingPrice:
-                                    u.unit_price > 0 ? String(Math.ceil(u.unit_price * 1.2)) : '',
-                                };
+                                const dec =
+                                  unmatchedDecisions[u.name] ??
+                                  defaultUnmatchedDecision(u.unit_price);
                                 return (
                                   <div
                                     key={u.name}

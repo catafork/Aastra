@@ -78,9 +78,23 @@ def test_full_pitch_walkthrough_e2e(client: TestClient) -> None:
     assert unknown_resp.json()["auto_executed"] is False
     assert len(client.get("/api/transactions").json()["transactions"]) == tx_count_before_unknown
 
-    # 6. Customer-scoped "Ask Aastra" works with customer_id
+    # 6. Explicit credit sale + Customer Space inline payment + Customer-scoped "Ask Aastra"
     customers = client.get("/api/customers").json()["customers"]
     nitin = next(c for c in customers if "nitin" in c["name"].lower())
+    credit_resp = client.post(
+        "/api/chat",
+        json={"message": "Nitin bought 2 packets of biscuits on credit", "session_id": "pitch-e2e"},
+    )
+    assert credit_resp.status_code == 200
+    assert credit_resp.json()["auto_executed"] is True
+
+    pay_resp = client.post(
+        "/api/chat",
+        json={"message": "Nitin paid Rs. 50", "session_id": "pitch-e2e"},
+    )
+    assert pay_resp.status_code == 200
+    assert pay_resp.json()["auto_executed"] is True
+
     scoped_resp = client.post(
         "/api/chat",
         json={
