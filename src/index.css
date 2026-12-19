@@ -1,0 +1,90 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Manrope", system-ui, -apple-system, sans-serif;
+  --font-sans: "Public Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-lime-pulse: #cdfa2e;
+  --color-lime-pulse-hover: #bef015;
+  --color-slate-ink: #101b22;
+  --color-slate-muted: #4d5f6b;
+  --color-sky-backdrop: #6d8fa8;
+  --color-surface-soft: #f4f7f9;
+  --color-hairline: #dfe6ec;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-sans);
+    color: var(--color-slate-ink);
+    background-color: #ffffff;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+}
+
+/* Apple-style continuous squircle surfaces (progressive enhancement with smooth fallback) */
+.squircle-xl {
+  border-radius: 30px;
+}
+.squircle-lg {
+  border-radius: 24px;
+}
+.squircle-md {
+  border-radius: 18px;
+}
+.squircle-sm {
+  border-radius: 14px;
+}
+.squircle-btn {
+  border-radius: 16px;
+}
+
+@supports (corner-shape: squircle) {
+  .squircle-xl {
+    border-radius: 42px;
+    corner-shape: squircle;
+  }
+  .squircle-lg {
+    border-radius: 34px;
+    corner-shape: squircle;
+  }
+  .squircle-md {
+    border-radius: 26px;
+    corner-shape: squircle;
+  }
+  .squircle-sm {
+    border-radius: 20px;
+    corner-shape: squircle;
+  }
+  .squircle-btn {
+    border-radius: 22px;
+    corner-shape: squircle;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Atmospheric hero-matched panel gradient for the AASTRA control rail */
+.aastra-rail-gradient {
+  background: linear-gradient(168deg, #64849e 0%, #375166 40%, #16242e 78%, #101b22 100%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

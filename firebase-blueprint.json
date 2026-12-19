@@ -1,0 +1,365 @@
+{
+  "entities": {
+    "BusinessProfile": {
+      "title": "BusinessProfile",
+      "description": "Account profile for a small business registered in AASTRA. Keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the business owner. Immutable after creation.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "username": {
+          "type": "string",
+          "description": "Unique-style handle chosen by the business owner.",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9._\\-]+$"
+        },
+        "businessName": {
+          "type": "string",
+          "description": "Display name of the shop or business.",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Full name of the primary account holder.",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "businessType": {
+          "type": "string",
+          "description": "Category describing the small business.",
+          "enum": [
+            "Retail Shop",
+            "Café or Bakery",
+            "Wholesale Distributor",
+            "Service Studio",
+            "Other"
+          ]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the business profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the business profile was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "username",
+        "businessName",
+        "ownerName",
+        "businessType",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "InventoryItem": {
+      "title": "InventoryItem",
+      "description": "Tracked product row stored under a business account.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sku": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "stock": {
+          "type": "number",
+          "description": "Current units on hand (0 to 1,000,000)."
+        },
+        "reorderAt": {
+          "type": "number",
+          "description": "Low-stock alert threshold (0 to 1,000,000)."
+        },
+        "unitPrice": {
+          "type": "number",
+          "description": "Unit price in INR (0 to 100,000,000)."
+        },
+        "supplier": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "sku",
+        "name",
+        "category",
+        "stock",
+        "reorderAt",
+        "unitPrice",
+        "supplier",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Accounting entry (sale, purchase, or expense) belonging to a business.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 200
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Sale",
+            "Sales Return",
+            "Purchase",
+            "Purchase Return",
+            "Expense",
+            "Other Income"
+          ]
+        },
+        "amount": {
+          "type": "number",
+          "description": "Positive monetary amount (> 0 and <= 100,000,000)."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["Voice", "Invoice OCR", "Manual"]
+        },
+        "dateLabel": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 30
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "description",
+        "category",
+        "amount",
+        "source",
+        "dateLabel",
+        "createdAt"
+      ]
+    },
+    "BusinessMessage": {
+      "title": "BusinessMessage",
+      "description": "Email or counter note tracked inside a business inbox.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channel": {
+          "type": "string",
+          "enum": ["email", "local"]
+        },
+        "sender": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "preview": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Needs reply", "Draft ready", "Sent"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "channel",
+        "sender",
+        "subject",
+        "preview",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SupplierQuote": {
+      "title": "SupplierQuote",
+      "description": "Vendor pricing quote used to compare restock costs.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "item": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "supplier": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "unitPrice": {
+          "type": "number",
+          "description": "Unit price quoted (> 0 and <= 100,000,000)."
+        },
+        "deliveryDays": {
+          "type": "number",
+          "description": "Delivery lead time in days (0 to 365)."
+        },
+        "minOrder": {
+          "type": "number",
+          "description": "Minimum order quantity (1 to 100,000)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "item",
+        "supplier",
+        "unitPrice",
+        "deliveryDays",
+        "minOrder",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WalkthroughRequest": {
+      "title": "WalkthroughRequest",
+      "description": "Public lead submission requesting a personal AASTRA walkthrough. Create-only for clients.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "businessName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 5,
+          "maxLength": 160,
+          "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$"
+        },
+        "businessType": {
+          "type": "string",
+          "enum": [
+            "Retail Shop",
+            "Café or Bakery",
+            "Wholesale Distributor",
+            "Service Studio"
+          ]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "name",
+        "businessName",
+        "email",
+        "businessType",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/businesses/{businessId}": {
+      "schema": { "$ref": "#/entities/BusinessProfile" },
+      "description": "Private business profile scoped strictly to the authenticated business owner UID."
+    },
+    "/businesses/{businessId}/inventory/{itemId}": {
+      "schema": { "$ref": "#/entities/InventoryItem" },
+      "description": "Inventory items belonging to the parent business account."
+    },
+    "/businesses/{businessId}/ledger/{entryId}": {
+      "schema": { "$ref": "#/entities/LedgerEntry" },
+      "description": "Daily sales, purchases, and expenses belonging to the parent business account."
+    },
+    "/businesses/{businessId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/BusinessMessage" },
+      "description": "Email replies and local counter notes belonging to the parent business account."
+    },
+    "/businesses/{businessId}/suppliers/{quoteId}": {
+      "schema": { "$ref": "#/entities/SupplierQuote" },
+      "description": "Supplier pricing quotes belonging to the parent business account."
+    },
+    "/walkthroughRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/WalkthroughRequest" },
+      "description": "Create-only walkthrough inquiry documents. Never readable, updatable, or deletable from client SDKs."
+    }
+  }
+}

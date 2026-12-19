@@ -1,0 +1,333 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Hardened Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwnerUid(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function ownsParentBusiness(businessId) {
+      return isOwnerUid(businessId)
+        && exists(/databases/$(database)/documents/businesses/$(businessId))
+        && get(/databases/$(database)/documents/businesses/$(businessId)).data.ownerId == request.auth.uid;
+    }
+
+    // ---- Entity Validation Blueprints ----
+    function isValidBusinessProfile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'username', 'businessName', 'ownerName',
+          'businessType', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'username', 'businessName', 'ownerName',
+          'businessType', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.username is string
+        && data.username.size() >= 3 && data.username.size() <= 32
+        && data.username.matches('^[a-zA-Z0-9._\\-]+$')
+        && data.businessName is string
+        && data.businessName.size() >= 2 && data.businessName.size() <= 100
+        && data.ownerName is string
+        && data.ownerName.size() >= 2 && data.ownerName.size() <= 80
+        && data.businessType in [
+          'Retail Shop',
+          'Café or Bakery',
+          'Wholesale Distributor',
+          'Service Studio',
+          'Other'
+        ]
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInventoryItem(data) {
+      return data.keys().hasAll([
+          'ownerId', 'sku', 'name', 'category', 'stock',
+          'reorderAt', 'unitPrice', 'supplier', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'sku', 'name', 'category', 'stock',
+          'reorderAt', 'unitPrice', 'supplier', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.sku is string
+        && data.sku.size() >= 2 && data.sku.size() <= 32
+        && data.sku.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string
+        && data.name.size() >= 2 && data.name.size() <= 120
+        && data.category is string
+        && data.category.size() >= 1 && data.category.size() <= 50
+        && data.stock is number && data.stock >= 0 && data.stock <= 1000000
+        && data.reorderAt is number && data.reorderAt >= 0 && data.reorderAt <= 1000000
+        && data.unitPrice is number && data.unitPrice >= 0 && data.unitPrice <= 100000000
+        && data.supplier is string
+        && data.supplier.size() >= 1 && data.supplier.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLedgerEntry(data) {
+      return data.keys().hasAll([
+          'ownerId', 'description', 'category', 'amount',
+          'source', 'dateLabel', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'description', 'category', 'amount',
+          'source', 'dateLabel', 'createdAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.description is string
+        && data.description.size() >= 2 && data.description.size() <= 200
+        && data.category in [
+          'Sale',
+          'Sales Return',
+          'Purchase',
+          'Purchase Return',
+          'Expense',
+          'Other Income'
+        ]
+        && data.amount is number && data.amount > 0 && data.amount <= 100000000
+        && data.source in ['Voice', 'Invoice OCR', 'Manual']
+        && data.dateLabel is string
+        && data.dateLabel.size() >= 2 && data.dateLabel.size() <= 30
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBusinessMessage(data) {
+      return data.keys().hasAll([
+          'ownerId', 'channel', 'sender', 'subject', 'preview',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'channel', 'sender', 'subject', 'preview',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.channel in ['email', 'local']
+        && data.sender is string
+        && data.sender.size() >= 1 && data.sender.size() <= 100
+        && data.subject is string
+        && data.subject.size() >= 1 && data.subject.size() <= 160
+        && data.preview is string
+        && data.preview.size() >= 1 && data.preview.size() <= 400
+        && data.status in ['Needs reply', 'Draft ready', 'Sent']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSupplierQuote(data) {
+      return data.keys().hasAll([
+          'ownerId', 'item', 'supplier', 'unitPrice',
+          'deliveryDays', 'minOrder', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'item', 'supplier', 'unitPrice',
+          'deliveryDays', 'minOrder', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.item is string
+        && data.item.size() >= 2 && data.item.size() <= 120
+        && data.supplier is string
+        && data.supplier.size() >= 2 && data.supplier.size() <= 100
+        && data.unitPrice is number && data.unitPrice > 0 && data.unitPrice <= 100000000
+        && data.deliveryDays is number && data.deliveryDays >= 0 && data.deliveryDays <= 365
+        && data.minOrder is number && data.minOrder >= 1 && data.minOrder <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWalkthroughRequest(data) {
+      return data.keys().hasAll([
+          'name', 'businessName', 'email', 'businessType', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'businessName', 'email', 'businessType', 'createdAt'
+        ])
+        && data.name is string
+        && data.name.size() >= 2 && data.name.size() <= 80
+        && data.businessName is string
+        && data.businessName.size() >= 2 && data.businessName.size() <= 100
+        && data.email is string
+        && data.email.size() >= 5 && data.email.size() <= 160
+        && data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$')
+        && data.businessType in [
+          'Retail Shop',
+          'Café or Bakery',
+          'Wholesale Distributor',
+          'Service Studio'
+        ]
+        && data.createdAt is timestamp;
+    }
+
+    // ---- Business Profile (Root Tenant Document) ----
+    match /businesses/{businessId} {
+      allow get: if isOwnerUid(businessId) && isValidId(businessId);
+      allow list: if false;
+
+      allow create: if isOwnerUid(businessId)
+        && isValidId(businessId)
+        && isValidBusinessProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwnerUid(businessId)
+        && isValidId(businessId)
+        && isValidBusinessProfile(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'username', 'businessName', 'ownerName', 'businessType', 'updatedAt'
+        ]);
+
+      allow delete: if isOwnerUid(businessId) && isValidId(businessId);
+
+      // ---- Inventory Subcollection ----
+      match /inventory/{itemId} {
+        allow get: if isOwnerUid(businessId) && isValidId(itemId) && ownsParentBusiness(businessId);
+        allow list: if isOwnerUid(businessId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwnerUid(businessId)
+          && isValidId(itemId)
+          && isValidInventoryItem(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsParentBusiness(businessId);
+
+        allow update: if isOwnerUid(businessId)
+          && isValidId(itemId)
+          && isValidInventoryItem(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && ownsParentBusiness(businessId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'sku', 'name', 'category', 'stock', 'reorderAt',
+              'unitPrice', 'supplier', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isOwnerUid(businessId) && isValidId(itemId) && ownsParentBusiness(businessId);
+      }
+
+      // ---- Ledger Subcollection (Append-only accounting entries) ----
+      match /ledger/{entryId} {
+        allow get: if isOwnerUid(businessId) && isValidId(entryId) && ownsParentBusiness(businessId);
+        allow list: if isOwnerUid(businessId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwnerUid(businessId)
+          && isValidId(entryId)
+          && isValidLedgerEntry(incoming())
+          && incoming().createdAt == request.time
+          && ownsParentBusiness(businessId);
+
+        allow update: if false;
+
+        allow delete: if isOwnerUid(businessId) && isValidId(entryId) && ownsParentBusiness(businessId);
+      }
+
+      // ---- Messages & Counter Notes Subcollection ----
+      match /messages/{messageId} {
+        allow get: if isOwnerUid(businessId) && isValidId(messageId) && ownsParentBusiness(businessId);
+        allow list: if isOwnerUid(businessId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwnerUid(businessId)
+          && isValidId(messageId)
+          && isValidBusinessMessage(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsParentBusiness(businessId);
+
+        allow update: if isOwnerUid(businessId)
+          && isValidId(messageId)
+          && isValidBusinessMessage(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && ownsParentBusiness(businessId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'channel', 'sender', 'subject', 'preview', 'status', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isOwnerUid(businessId) && isValidId(messageId) && ownsParentBusiness(businessId);
+      }
+
+      // ---- Supplier Quotes Subcollection ----
+      match /suppliers/{quoteId} {
+        allow get: if isOwnerUid(businessId) && isValidId(quoteId) && ownsParentBusiness(businessId);
+        allow list: if isOwnerUid(businessId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwnerUid(businessId)
+          && isValidId(quoteId)
+          && isValidSupplierQuote(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsParentBusiness(businessId);
+
+        allow update: if isOwnerUid(businessId)
+          && isValidId(quoteId)
+          && isValidSupplierQuote(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && ownsParentBusiness(businessId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'item', 'supplier', 'unitPrice', 'deliveryDays', 'minOrder', 'updatedAt'
+          ]);
+
+        allow delete: if isOwnerUid(businessId) && isValidId(quoteId) && ownsParentBusiness(businessId);
+      }
+    }
+
+    // ---- Walkthrough Requests (Write-only lead form; PII isolated) ----
+    match /walkthroughRequests/{requestId} {
+      allow read, update, delete: if false;
+
+      allow create: if isValidId(requestId)
+        && isValidWalkthroughRequest(incoming())
+        && incoming().createdAt == request.time;
+    }
+  }
+}
