@@ -1,0 +1,6 @@
+{
+  "name": "AASTRA — Local Voice AI for Small Business",
+  "description": "An on-device, voice-controlled business management workspace combining inventory, SQLite accounting, email, local communication, supplier search, and printed invoice analysis with explicit permission controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
