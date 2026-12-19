@@ -477,9 +477,15 @@ def process_bill_upload(
         for issue in audit.issues
         if issue.issue_type != "resolves_flagged_bill"
     ]
-    math_correction_types = {"line_math_error", "subtotal_mismatch", "total_mismatch"}
+    correction_types = {
+        "line_math_error",
+        "subtotal_mismatch",
+        "total_mismatch",
+        "invalid_value",
+        "duplicate_bill",
+    }
     had_discrepancies = (
-        any(issue.issue_type in math_correction_types for issue in audit.issues)
+        any(issue.issue_type in correction_types for issue in audit.issues)
         or audit.resolves_flagged_transaction_id is not None
     )
 
@@ -557,7 +563,7 @@ def process_bill_upload(
     # Natural spoken summary in NPR (markdown-free).
     tts_parts: list[str] = [f"Scanned bill from {display_vendor}."]
     if audit.is_duplicate:
-        tts_parts.append("Warning: this looks like a duplicate of a bill already in your records.")
+        tts_parts.append("Alert: this looks like a duplicate of a bill already recorded as a transaction.")
     elif audit.resolves_flagged_transaction_id is not None:
         tts_parts.append("This matches your previously flagged bill and will resolve its discrepancy once confirmed.")
 

@@ -744,8 +744,8 @@ def _mock_extract_bill(*, file_bytes: bytes, filename: str) -> ExtractedBillData
             printed_total=1900.0,
         )
 
-    # Default realistic Nepal supplier bill matching the seeded flagged bill BILL-HBD-2026-041,
-    # featuring an intentional line math error, grand total mismatch, and Smart Split items.
+    # Default realistic Nepal supplier bill matching the seeded flagged bill BILL-HBD-2026-041
+    # (printed Rs. 12,500 vs computed Rs. 11,400, off by Rs. 1,100) with Smart Split items.
     return ExtractedBillData(
         vendor_name="Himalayan Beverage Distributors",
         bill_number="BILL-HBD-2026-041",
@@ -753,24 +753,24 @@ def _mock_extract_bill(*, file_bytes: bytes, filename: str) -> ExtractedBillData
         line_items=[
             ExtractedBillLineItem(
                 name="Frooti Mango Pack",
-                quantity=10.0,
+                quantity=100.0,
                 unit_price=95.0,
-                printed_line_total=1050.0,  # Intentional error: 10 * 95 = 950
+                printed_line_total=10000.0,  # Intentional error: 100 * 95 = 9,500
             ),
             ExtractedBillLineItem(
                 name="Real Apple Juice 1L",
-                quantity=5.0,
+                quantity=6.0,
                 unit_price=210.0,
-                printed_line_total=1050.0,
+                printed_line_total=1260.0,
             ),
             ExtractedBillLineItem(
                 name="Plastic Delivery Crate Deposit",
                 quantity=2.0,
-                unit_price=250.0,
-                printed_line_total=500.0,
+                unit_price=320.0,
+                printed_line_total=640.0,
             ),
         ],
-        printed_subtotal=2600.0,
+        printed_subtotal=11900.0,
         tax=0.0,
-        printed_total=2750.0,  # Intentional error: computed 2500 vs printed 2750
+        printed_total=12500.0,  # Intentional error: computed 11,400 vs printed 12,500 (off by 1,100)
     )

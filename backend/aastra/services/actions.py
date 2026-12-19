@@ -415,6 +415,21 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _resolve_bill_discrepancy_alerts(conn: sqlite3.Connection, term: str) -> int:
+    escaped = _escape_like(term)
+    cursor = conn.execute(
+        """
+        UPDATE alerts
+        SET is_resolved = 1
+        WHERE alert_type = 'bill_discrepancy'
+          AND is_resolved = 0
+          AND LOWER(message) LIKE LOWER(?) ESCAPE '\\'
+        """,
+        (f"%{escaped}%",),
+    )
+    return int(cursor.rowcount)
+
+
 def _execute_record_bill(
     conn: sqlite3.Connection, payload: dict[str, Any], now_iso: str
 ) -> str:
@@ -540,32 +555,9 @@ def _execute_record_bill(
     # Resolve related bill_discrepancy alerts.
     resolved_alerts = 0
     if bill_number:
-        escaped_bill = _escape_like(bill_number)
-        cur = conn.execute(
-            """
-            UPDATE alerts
-            SET is_resolved = 1
-            WHERE alert_type = 'bill_discrepancy'
-              AND is_resolved = 0
-              AND LOWER(message) LIKE LOWER(?) ESCAPE '\\'
-            """,
-            (f"%{escaped_bill}%",),
-        )
-        resolved_alerts += cur.rowcount
-
+        resolved_alerts += _resolve_bill_discrepancy_alerts(conn, bill_number)
     if updated_flagged and resolved_alerts == 0 and vendor_name:
-        escaped_vendor = _escape_like(vendor_name)
-        cur = conn.execute(
-            """
-            UPDATE alerts
-            SET is_resolved = 1
-            WHERE alert_type = 'bill_discrepancy'
-              AND is_resolved = 0
-              AND LOWER(message) LIKE LOWER(?) ESCAPE '\\'
-            """,
-            (f"%{escaped_vendor}%",),
-        )
-        resolved_alerts += cur.rowcount
+        resolved_alerts += _resolve_bill_discrepancy_alerts(conn, vendor_name)
 
     parts = [
         f"Confirmed. Saved {audit_status} bill from {vendor_name} for {format_npr_spoken(total_amount)}"

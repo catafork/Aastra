@@ -231,8 +231,8 @@ def test_confirm_record_bill_updates_stock_resolves_discrepancy_and_keeps_skus_c
         for group in inv_resp["categories"]
         for item in group["items"]
     }
-    assert items_by_name["Frooti Mango Pack"]["quantity"] == 58.0
-    assert items_by_name["Real Apple Juice 1L"]["quantity"] == 17.0
+    assert items_by_name["Frooti Mango Pack"]["quantity"] == 148.0
+    assert items_by_name["Real Apple Juice 1L"]["quantity"] == 18.0
     assert items_by_name["Real Apple Juice 1L"]["is_low_stock"] is False
 
     # Seeded bill_discrepancy alert and Real Apple Juice low_stock alert are both resolved!
@@ -240,12 +240,12 @@ def test_confirm_record_bill_updates_stock_resolves_discrepancy_and_keeps_skus_c
     assert alerts_resp["summary"]["by_type"].get("bill_discrepancy", 0) == 0
     assert not any("Real Apple Juice" in a["message"] for a in alerts_resp["alerts"])
 
-    # Search Finance for BILL-HBD-2026-041: single corrected transaction with Rs. 2,500 total.
+    # Search Finance for BILL-HBD-2026-041: single corrected transaction with Rs. 11,400 total.
     search_resp = client.get("/api/search", params={"q": "BILL-HBD-2026-041"}).json()
     finance_hits = search_resp["spaces"]["finance"]
     assert len(finance_hits) == 1
     assert finance_hits[0]["audit_status"] == "corrected"
-    assert finance_hits[0]["total_amount"] == 2500.0
+    assert finance_hits[0]["total_amount"] == 11400.0
 
     # Double confirm is cleanly rejected with 409.
     dup_confirm = client.post(f"/api/actions/{action_id}/confirm")
