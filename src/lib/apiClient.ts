@@ -323,11 +323,50 @@ export async function apiDeleteLedgerEntry(id: string): Promise<void> {
   });
 }
 
-// ---- Parties (Customers & Retailers with Favorites) ----
+// ---- Parties (Unified SQLite Customers, Retailers & Customer Space) ----
+export interface CustomerSpaceLineItem {
+  name: string;
+  unit?: string;
+  quantity: number;
+  unit_price: number;
+  total: number;
+}
+
+export interface CustomerSpaceLedgerEntry {
+  id: number;
+  customer_id: number;
+  transaction_id: number | null;
+  entry_type: 'sale_paid' | 'sale_udharo' | 'sale_partial' | 'payment';
+  items: CustomerSpaceLineItem[];
+  total_amount: number;
+  paid_amount: number;
+  udharo_delta: number;
+  balance_after: number;
+  notes: string;
+  created_at: string;
+}
+
+export interface PartyDetailResponse {
+  party: PartyContact;
+  totalBought: number;
+  totalPaid: number;
+  balanceDue: number;
+  orderCount: number;
+  purchaseHistory: CustomerSpaceLedgerEntry[];
+  paymentHistory: CustomerSpaceLedgerEntry[];
+  ledger: CustomerSpaceLedgerEntry[];
+}
+
+export async function apiFetchPartyDetail(id: string): Promise<PartyDetailResponse> {
+  return apiRequest<PartyDetailResponse>(`/api/parties/${encodeURIComponent(id)}`);
+}
+
 export async function apiSaveParty(input: {
   name: string;
   role: PartyRole;
   phone?: string;
+  email?: string;
+  address?: string;
   note?: string;
   isFavorite?: boolean;
 }): Promise<PartyContact> {
@@ -340,7 +379,9 @@ export async function apiSaveParty(input: {
 
 export async function apiUpdateParty(
   id: string,
-  updates: Partial<Pick<PartyContact, 'name' | 'role' | 'phone' | 'note' | 'isFavorite'>>
+  updates: Partial<
+    Pick<PartyContact, 'name' | 'role' | 'phone' | 'email' | 'address' | 'note' | 'isFavorite'>
+  >
 ): Promise<PartyContact> {
   const data = await apiRequest<{ party: PartyContact }>(
     `/api/parties/${encodeURIComponent(id)}`,
@@ -350,6 +391,16 @@ export async function apiUpdateParty(
     }
   );
   return data.party;
+}
+
+export async function apiRecordPartyPayment(
+  id: string,
+  input: { amount: number; notes?: string }
+): Promise<PartyDetailResponse> {
+  return apiRequest<PartyDetailResponse>(`/api/parties/${encodeURIComponent(id)}/payments`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
 }
 
 export async function apiDeleteParty(id: string): Promise<void> {

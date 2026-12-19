@@ -4,11 +4,11 @@
 
 **Blocked by:** 02: Duplicate-Free Inventory & Full Inline Stock Editing, 03: Unified SQLite Parties, Favourites & Interactive Customer Space
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Backend AI configuration defaults to `gemini-2.5-flash-lite` with `LLM_FALLBACK_MODEL=gemini-2.5-flash`; when the primary model returns `429` or `503`, the AI client retries once against the fallback model automatically and remains OpenRouter-compatible via environment variables.
-- [ ] Natural commands like `"Nitin bought 15 dozens of biscuits"`, `"Ramesh bought 5 packets of biscuits"`, and `"Nitin bought 5 Whole Milk Gallon"` match the exact SQLite **Inventory Item**, preserve its real unit (`packet`, `Gallon`, etc.), and convert `15 dozens` to `180` countable units accurately.
-- [ ] Default sales with no credit wording are always recorded as **Paid (Cash)** with `paid_amount = total_amount` and `balance_due = 0`; default replies never mention `"Udharo"`.
-- [ ] Sales explicitly specifying `"on credit"`, `"unpaid"`, `"debt"`, or partial payment (e.g., `"paid Rs. 500 rest on credit"`) accurately record the unpaid balance in the buyer's **Customer Space** using clean `"Credit / Balance Due"` terminology.
-- [ ] Attempting to sell more than live SQLite stock is blocked with a clear reply stating the exact available quantity and real unit, leaving inventory unchanged.
-- [ ] Backend HTTP tests (with `LLM_PROVIDER=mock` plus simulated `429`/`503` fallback tests) verify every matching, unit-preservation, dozen-conversion, paid-by-default, explicit-credit, and negative-stock scenario.
+- [x] Backend AI configuration defaults to `gemini-2.5-flash-lite` with `LLM_FALLBACK_MODEL=gemini-2.5-flash`; when the primary model returns `429` or `503`, the AI client retries once against the fallback model automatically and remains OpenRouter-compatible via environment variables.
+- [x] Natural commands like `"Nitin bought 15 dozens of biscuits"`, `"Ramesh bought 5 packets of biscuits"`, and `"Nitin bought 5 Whole Milk Gallon"` match the exact SQLite **Inventory Item**, preserve its real unit (`packet`, `Gallon`, etc.), and convert `15 dozens` to `180` countable units accurately.
+- [x] Default sales with no credit wording are always recorded as **Paid (Cash)** with `paid_amount = total_amount` and `balance_due = 0`; default replies never mention `"Udharo"`.
+- [x] Sales explicitly specifying `"on credit"`, `"unpaid"`, `"debt"`, or partial payment (e.g., `"paid Rs. 500 rest on credit"`) accurately record the unpaid balance in the buyer's **Customer Space** using clean `"Credit / Balance Due"` terminology.
+- [x] Attempting to sell more than live SQLite stock is blocked with a clear reply stating the exact available quantity and real unit, leaving inventory unchanged.
+- [x] Backend HTTP tests (with `LLM_PROVIDER=mock` plus simulated `429`/`503` fallback tests) verify every matching, unit-preservation, dozen-conversion, paid-by-default, explicit-credit, and negative-stock scenario.

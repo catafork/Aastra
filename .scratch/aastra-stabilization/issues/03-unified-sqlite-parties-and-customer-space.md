@@ -4,11 +4,11 @@
 
 **Blocked by:** 01: Clean Slate — Dead Code Removal, Stock Sheet & Commands Retirement, Minimal NPR Seed
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Customers, retailers, and `is_favorite` flags are persisted solely in SQLite; the Express JSON store no longer stores or merges party/favourite records.
-- [ ] Renaming a customer or retailer preserves their Favourite status, full transaction history, and balance due with zero orphaned or duplicate party rows.
-- [ ] Filtering **Parties** by `All`, `Favourites`, `Customers`, and `Retailers` displays accurate, live SQLite-backed records and supports adding, starring/unstarring, and editing parties.
-- [ ] Clicking any party opens their interactive **Customer Space** showing accurate Total Bought, Total Paid, Outstanding Balance Due, Order Count, and searchable itemized history (item, quantity, true unit, amount, date, payment status).
-- [ ] Inline **Log Sale**, **Record Payment**, **Toggle Favourite**, and **Edit Contact** actions work directly inside the **Customer Space**, deduct stock / update balance due atomically, and immediately refresh both the open **Customer Space** and all workspace tabs via SSE.
-- [ ] Backend HTTP tests verify SQLite party/favourite CRUD, rename-preserves-favourite, inline payment reducing balance due, and complete itemized **Customer Space** detail retrieval.
+- [x] Customers, retailers, and `is_favorite` flags are persisted solely in SQLite; the Express JSON store no longer stores or merges party/favourite records.
+- [x] Renaming a customer or retailer preserves their Favourite status, full transaction history, and balance due with zero orphaned or duplicate party rows.
+- [x] Filtering **Parties** by `All`, `Favourites`, `Customers`, and `Retailers` displays accurate, live SQLite-backed records and supports adding, starring/unstarring, and editing parties.
+- [x] Clicking any party opens their interactive **Customer Space** showing accurate Total Bought, Total Paid, Outstanding Balance Due, Order Count, and searchable itemized history (item, quantity, true unit, amount, date, payment status).
+- [x] Inline **Log Sale**, **Record Payment**, **Toggle Favourite**, and **Edit Contact** actions work directly inside the **Customer Space**, deduct stock / update balance due atomically, and immediately refresh both the open **Customer Space** and all workspace tabs via SSE.
+- [x] Backend HTTP tests verify SQLite party/favourite CRUD, rename-preserves-favourite, inline payment reducing balance due, and complete itemized **Customer Space** detail retrieval.

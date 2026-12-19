@@ -196,6 +196,9 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
     Array<{ id: string; role: 'user' | 'assistant' | 'error'; text: string }>
   >([]);
   const [commandInput, setCommandInput] = useState('');
+  const [scopedParty, setScopedParty] = useState<PartyContact | null>(null);
+  const [workspaceRefreshTick, setWorkspaceRefreshTick] = useState(0);
+  const commandInputRef = useRef<HTMLInputElement | null>(null);
   const [liveTranscript, setLiveTranscript] = useState('');
   const [lastHeard, setLastHeard] = useState<string | null>(null);
   const [commandResult, setCommandResult] = useState<CommandResult | null>(null);
@@ -240,6 +243,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
       setLedger(data.ledger);
       setParties(data.parties ?? []);
       setAastraState(data.aastra ?? null);
+      setWorkspaceRefreshTick((tick) => tick + 1);
     } catch (err) {
       if (version !== loadVersion.current) return;
       setAastraState(null);
@@ -557,9 +561,22 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
     e.preventDefault();
     if (!commandInput.trim() || busy || aastraThinking) return;
     if (aastraPending) { setRailError('Approve or cancel the current entry first.'); return; }
-    const text = commandInput;
+    const rawText = commandInput.trim();
+    const text =
+      scopedParty && !rawText.toLowerCase().includes(scopedParty.name.toLowerCase())
+        ? `Regarding ${scopedParty.name}: ${rawText}`
+        : rawText;
     setCommandInput('');
     void runPromptThroughAastra(text);
+  };
+
+  const handleAskAastraForParty = (party: PartyContact) => {
+    setScopedParty(party);
+    setCommandInput(`What did ${party.name} buy and what is their balance due?`);
+    window.setTimeout(() => {
+      commandInputRef.current?.focus();
+      commandInputRef.current?.select();
+    }, 50);
   };
 
   const openManualAdd = (presetCategory: LedgerCategory = 'Sale') => {
@@ -657,6 +674,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
     name: string;
     role: PartyRole;
     phone: string;
+    email?: string;
     note: string;
     isFavorite: boolean;
   }) => {
@@ -1583,11 +1601,15 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                 >
                   <PartiesTab
                     parties={parties}
+                    inventory={inventory}
                     ledger={ledger}
+                    refreshTick={workspaceRefreshTick}
                     busy={busy}
                     onAddParty={handleAddParty}
                     onToggleFavorite={handleTogglePartyFavorite}
                     onDeleteParty={handleDeleteParty}
+                    onRefreshWorkspace={() => loadAll(true)}
+                    onAskAastra={handleAskAastraForParty}
                   />
                 </motion.div>
               )}
@@ -2458,7 +2480,14 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                         <p>Tax {formatCurrency(lastBillReport.audit.tax)}</p>
                       </div>}
                       {lastBillReport?.audit.issues.map((issue, i) => <p className="text-red-700" key={i}>{issue.message}</p>)}
-                      {aastraPending.action_type === 'log_sale' && <p>Paid {formatCurrency(Number(aastraPending.diff_preview.paid_amount_npr))} · Udharo {formatCurrency(Number(aastraPending.diff_preview.udharo_amount_npr))}</p>}
+                      {aastraPending.action_type === 'log_sale' && (
+                        <p>
+                          Paid {formatCurrency(Number(aastraPending.diff_preview.paid_amount_npr))}
+                          {Number(aastraPending.diff_preview.udharo_amount_npr) > 0
+                            ? ` · Balance Due ${formatCurrency(Number(aastraPending.diff_preview.udharo_amount_npr))}`
+                            : ' (Cash)'}
+                        </p>
+                      )}
                       {lastBillReport && (
                         <>
                           {lastBillReport.smart_split.matched_items.length > 0 && (
@@ -2527,12 +2556,28 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
 
             {/* Typed Command Input + Quick Upload Buttons */}
             <form onSubmit={handleCommandSubmit} className="space-y-2.5">
+              {scopedParty && (
+                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 squircle-sm bg-[#cdfa2e]/15 border border-[#cdfa2e]/40 text-[11.5px] text-[#cdfa2e]">
+                  <span className="truncate">
+                    Customer Space: <strong className="text-white">{scopedParty.name}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setScopedParty(null)}
+                    aria-label="Clear customer scope"
+                    className="text-white/75 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
               <div className="flex gap-2">
                 <input
+                  ref={commandInputRef}
                   type="text"
                   value={commandInput}
                   onChange={(e) => setCommandInput(e.target.value)}
-                  placeholder='e.g. "Add 10 packets of biscuits to inventory"'
+                  placeholder='e.g. "Nitin bought 5 packets of biscuits"'
                   aria-label="Voice command input"
                   className="flex-1 min-w-0 px-3.5 py-2.5 squircle-sm bg-white/10 border border-white/18 text-[13px] text-white placeholder:text-white/55 focus:outline-none focus:border-[#cdfa2e]"
                 />
@@ -2655,7 +2700,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
               )}
               {entryCategory === 'Sale' && <div className="flex gap-2 text-sm">
                 <select aria-label="Payment status" className="border rounded-lg p-2" value={entryPayment} onChange={e => setEntryPayment(e.target.value)}>
-                  <option value="paid">Paid in full</option><option value="udharo">Udharo</option><option value="partial">Part paid</option>
+                  <option value="paid">Paid (Cash)</option><option value="udharo">Credit / Balance Due</option><option value="partial">Partial Payment</option>
                 </select>
                 {entryPayment === 'partial' && <input aria-label="Paid amount" placeholder="Paid Rs." type="number" required min="0.01" step="0.01" value={entryPaid} onChange={e => setEntryPaid(e.target.value)} className="border rounded-lg p-2 min-w-0" />}
               </div>}

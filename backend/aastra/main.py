@@ -30,6 +30,7 @@ from aastra.schemas import (
     ChatResponse,
     CustomerCreateRequest,
     CustomerDetailResponse,
+    CustomerPaymentRequest,
     CustomersSpaceResponse,
     CustomerSummaryResponse,
     CustomerUpdateRequest,
@@ -62,6 +63,7 @@ from aastra.services.customers import (
     delete_customer,
     get_customer_detail,
     get_customers_space,
+    record_customer_payment,
     update_customer,
 )
 from aastra.services.finance import (
@@ -302,6 +304,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def customer_detail(customer_id: int) -> CustomerDetailResponse:
         """Return one Customer Space with itemized purchase and payment history."""
         return get_customer_detail(workspace.get(), customer_id)
+
+    @app.post(
+        "/api/customers/{customer_id}/payments",
+        response_model=CustomerDetailResponse,
+        status_code=201,
+        tags=["Customers Space"],
+    )
+    def post_customer_payment_direct(
+        customer_id: int, body: CustomerPaymentRequest
+    ) -> CustomerDetailResponse:
+        """Record an inline payment inside a Customer Space atomically."""
+        return record_customer_payment(workspace.get(), customer_id, body)
 
     @app.get("/api/search", response_model=UnifiedSearchResponse, tags=["Search"])
     def unified_search(q: str = "") -> UnifiedSearchResponse:

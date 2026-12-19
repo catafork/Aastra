@@ -21,8 +21,9 @@ class Settings(BaseSettings):
     llm_provider: LlmProvider = "mock"
     llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     llm_api_key: str = ""
-    llm_model: str = "gemini-3.5-flash-lite"
-    vision_model: str = "gemini-3.5-flash-lite"
+    llm_model: str = "gemini-2.5-flash-lite"
+    vision_model: str = "gemini-2.5-flash-lite"
+    llm_fallback_model: str = "gemini-2.5-flash"
     aastra_db_path: str = "aastra.db"
 
     @property

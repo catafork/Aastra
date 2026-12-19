@@ -183,8 +183,11 @@ class CustomerCreateRequest(BaseModel):
 
     name: str = Field(..., min_length=2, max_length=120)
     phone: str = ""
+    email: str = ""
     address: str = ""
     notes: str = ""
+    party_type: Literal["customer", "retailer"] = "customer"
+    is_favorite: bool = False
 
 
 class CustomerUpdateRequest(BaseModel):
@@ -192,8 +195,18 @@ class CustomerUpdateRequest(BaseModel):
 
     name: str | None = None
     phone: str | None = None
+    email: str | None = None
     address: str | None = None
     notes: str | None = None
+    party_type: Literal["customer", "retailer"] | None = None
+    is_favorite: bool | None = None
+
+
+class CustomerPaymentRequest(BaseModel):
+    """Inline payment payload recorded directly inside a Customer Space."""
+
+    amount: float = Field(..., gt=0.0)
+    notes: str = ""
 
 
 class TransactionCreateRequest(BaseModel):
@@ -271,10 +284,12 @@ class CustomerSummaryResponse(BaseModel):
     id: int
     name: str
     phone: str
+    email: str = ""
     address: str
     udharo_balance: float
     total_purchases: float
     total_paid: float
+    order_count: int = 0
     has_udharo: bool
     notes: str
     party_type: Literal["customer", "retailer"] = "customer"
@@ -317,9 +332,13 @@ class CustomerLedgerEntryResponse(BaseModel):
 
 
 class CustomerDetailResponse(SpokenResponse):
-    """Individual Customer Space with purchase history, payment history, and Udharo balance."""
+    """Individual Customer Space with purchase history, payment history, and balance due."""
 
     customer: CustomerSummaryResponse
+    total_bought: float = 0.0
+    total_paid: float = 0.0
+    balance_due: float = 0.0
+    order_count: int = 0
     purchase_history: list[CustomerLedgerEntryResponse]
     payment_history: list[CustomerLedgerEntryResponse]
     ledger: list[CustomerLedgerEntryResponse]

@@ -99,17 +99,25 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "log_sale",
-            "description": "Stage a Pending Action to record a paid, partial, or Udharo customer sale.",
+            "description": (
+                "Stage a Pending Action to record a customer sale. ALWAYS default payment_status "
+                "to 'paid' (cash) unless the user explicitly writes 'on credit', 'unpaid', 'debt', "
+                "or specifies a partial payment amount."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "customer_name": {"type": "string"},
                     "item_name": {"type": "string"},
                     "quantity": {"type": "number"},
-                    "payment_status": {"type": "string", "enum": ["paid", "udharo", "partial"]},
+                    "payment_status": {
+                        "type": "string",
+                        "enum": ["paid", "udharo", "partial"],
+                        "default": "paid",
+                    },
                     "paid_amount": {"type": "number"},
                 },
-                "required": ["customer_name", "item_name", "quantity", "payment_status"],
+                "required": ["customer_name", "item_name", "quantity"],
             },
         },
     },
@@ -117,7 +125,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "record_payment",
-            "description": "Stage a Pending Action to record a customer Udharo payment in NPR.",
+            "description": "Stage a Pending Action to record a customer balance payment in NPR.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -709,8 +717,8 @@ def _mock_decide(
     return ToolDecision(
         tool_name=None,
         direct_reply=(
-            "I can check live stock, alerts, and customer Udharo, or prepare sales, payments, "
-            "stock updates, and messages for your one-click confirmation."
+            "I can check live stock, alerts, and customer balances, or record sales, payments, "
+            "stock updates, and messages."
         ),
     )
 
@@ -778,8 +786,23 @@ class AIClient:
                 raw_bytes: bytes = resp.read()
                 return raw_bytes.decode("utf-8")
 
+        def _post_with_retry(body: dict[str, Any]) -> str:
+            try:
+                return _post(body)
+            except urllib.error.HTTPError as exc:
+                fallback_model = self._settings.llm_fallback_model.strip()
+                if (
+                    exc.code in (429, 503)
+                    and fallback_model
+                    and fallback_model != str(body.get("model", "")).strip()
+                ):
+                    retry_body = dict(body)
+                    retry_body["model"] = fallback_model
+                    return _post(retry_body)
+                raise
+
         try:
-            raw_data = _post(request_body)
+            raw_data = _post_with_retry(request_body)
         except urllib.error.HTTPError as exc:
             err_detail = ""
             try:
@@ -791,7 +814,7 @@ class AIClient:
                 fallback_body = dict(request_body)
                 fallback_body.pop("tool_choice", None)
                 try:
-                    raw_data = _post(fallback_body)
+                    raw_data = _post_with_retry(fallback_body)
                 except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
                     return ToolDecision(
                         tool_name=None,
@@ -807,7 +830,11 @@ class AIClient:
                     else (
                         "Rate limit reached on your AI provider. Wait a moment and try again."
                         if exc.code == 429
-                        else "Check LLM_MODEL and LLM_BASE_URL in backend/.env."
+                        else (
+                            "Your AI provider is temporarily unavailable. Please try again in a moment."
+                            if exc.code == 503
+                            else "Check LLM_MODEL and LLM_BASE_URL in backend/.env."
+                        )
                     )
                 )
                 return ToolDecision(
@@ -923,16 +950,32 @@ class AIClient:
         if self._settings.llm_api_key:
             headers["Authorization"] = f"Bearer {self._settings.llm_api_key}"
 
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(request_body).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
+        def _post_vision(body: dict[str, Any]) -> str:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                raw_bytes: bytes = resp.read()
+                return raw_bytes.decode("utf-8")
 
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                raw_data = resp.read().decode("utf-8")
+            try:
+                raw_data = _post_vision(request_body)
+            except urllib.error.HTTPError as primary_exc:
+                fallback_model = self._settings.llm_fallback_model.strip()
+                if (
+                    primary_exc.code in (429, 503)
+                    and fallback_model
+                    and fallback_model != str(request_body.get("model", "")).strip()
+                ):
+                    retry_body = dict(request_body)
+                    retry_body["model"] = fallback_model
+                    raw_data = _post_vision(retry_body)
+                else:
+                    raise
         except urllib.error.HTTPError as exc:
             hint = (
                 "Check your LLM_API_KEY in backend/.env."

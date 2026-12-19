@@ -3,47 +3,216 @@
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 from typing import Any
 
 from aastra.formatting import line_total
 from aastra.services.ai_client import ToolDecision
+
+NUMBER = r"(?:\d[\d,]*(?:\.\d{1,2})?)"
+MONEY = rf"(?:(?:rs\.?|npr|रु|₹)\s*)?({NUMBER})"
+UNITS = (
+    r"dozens?|dz|gallons?|gal|pcs?|pieces?|units?|packets?|packs?|boxes|box|"
+    r"cartons?|bags?|sacks?|bottles?|cases?|kg[s]?|kilos?|grams?|g|"
+    r"litres?|liters?|ltrs?|ml|l|rolls?|jars?|cans?|tins?"
+)
+
+_COUNTABLE_UNITS: frozenset[str] = frozenset(
+    {
+        "piece",
+        "pack",
+        "box",
+        "carton",
+        "bag",
+        "bottle",
+        "case",
+        "roll",
+        "jar",
+        "can",
+        "tin",
+        "sack",
+    }
+)
+_CONTAINER_FILLER_UNITS: frozenset[str] = frozenset(
+    {"piece", "pack", "box", "bottle", "carton", "bag", "case"}
+)
+_STOP_TOKENS: frozenset[str] = frozenset({"of", "the", "a", "an", "and"})
 
 
 def key(value: str) -> str:
     return " ".join(value.casefold().split())
 
 
+def unit_key(unit: str) -> str:
+    cleaned = key(unit)
+    if cleaned in ("gal", "gallon", "gallons"):
+        return "gallon"
+    if cleaned in ("kg", "kgs", "kilo", "kilos"):
+        return "kg"
+    if cleaned in ("l", "ltr", "ltrs", "liter", "liters", "litre", "litres"):
+        return "l"
+    if cleaned in ("g", "gram", "grams"):
+        return "g"
+    if cleaned in ("pc", "pcs", "piece", "pieces", "unit", "units"):
+        return "piece"
+    if cleaned in ("dz", "dozen", "dozens"):
+        return "dozen"
+    if cleaned in ("box", "boxes"):
+        return "box"
+    if cleaned in ("pack", "packs", "packet", "packets"):
+        return "pack"
+    return cleaned.removesuffix("s")
+
+
+def _stem(token: str) -> str:
+    tok = token.casefold()
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 4 and tok.endswith("es") and tok[-3] in ("x", "s", "z", "h"):
+        return tok[:-2]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
+def _tokens(text: str) -> list[str]:
+    return [tok for tok in re.findall(r"[a-z0-9]+", text.casefold()) if tok not in _STOP_TOKENS]
+
+
+def _strip_container_and_trailing_unit(query: str) -> tuple[str, str | None]:
+    """Strip leading container phrasing and optional trailing unit from a product query."""
+    cleaned = " ".join(query.split()).strip(" ,.!?")
+    cleaned = re.sub(r"^(?:of\s+)+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+from\s+(?:us|me)$", "", cleaned, flags=re.IGNORECASE)
+    extracted_unit: str | None = None
+
+    lead = re.match(rf"^({UNITS})\s+(?:of\s+)?(.+)$", cleaned, flags=re.IGNORECASE)
+    if lead:
+        extracted_unit = lead.group(1)
+        cleaned = lead.group(2).strip()
+        cleaned = re.sub(r"^(?:of\s+)+", "", cleaned, flags=re.IGNORECASE)
+
+    # Strip a trailing unit word (e.g. "Whole Milk Gallon" -> "Whole Milk", unit="Gallon")
+    trail = re.match(rf"^(.+?)\s+({UNITS})$", cleaned, flags=re.IGNORECASE)
+    if trail:
+        candidate_base = trail.group(1).strip()
+        if candidate_base and extracted_unit is None:
+            extracted_unit = trail.group(2)
+            cleaned = candidate_base
+
+    return cleaned, extracted_unit
+
+
 def candidates(items: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
-    term = key(query)
-    if not term:
+    """Match an item query against live SQLite inventory with noise stripping & fuzzy fallback."""
+    raw_term = key(query)
+    if not raw_term:
         return []
-    exact = [i for i in items if term in (key(i["sku"]), key(i["name"]))]
-    if exact:
-        return exact
-    return [i for i in items if re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", key(i["name"]))]
+
+    stripped_raw, trailing_unit = _strip_container_and_trailing_unit(query)
+    stripped_term = key(stripped_raw)
+    terms_to_try = [raw_term]
+    if stripped_term and stripped_term != raw_term:
+        terms_to_try.append(stripped_term)
+
+    # Tier 1: Exact SKU or item name match (raw or stripped of trailing unit).
+    for term in terms_to_try:
+        exact = [i for i in items if term in (key(i["sku"]), key(i["name"]))]
+        if exact:
+            return exact
+
+    # Tier 2: Exact stemmed name match (e.g. "biscuit" -> "Biscuits").
+    for term in terms_to_try:
+        q_stems = [_stem(t) for t in _tokens(term)]
+        if not q_stems:
+            continue
+        stemmed_exact = [
+            i for i in items if [_stem(t) for t in _tokens(str(i["name"]))] == q_stems
+        ]
+        if stemmed_exact:
+            return stemmed_exact
+
+    # Tier 3: Whole-word / stemmed-token subset match (preserves ambiguity for e.g. "tea").
+    for term in terms_to_try:
+        q_tokens = _tokens(term)
+        if not q_tokens:
+            continue
+        q_stems = [_stem(t) for t in q_tokens]
+        matched: list[dict[str, Any]] = []
+        for item in items:
+            item_name_key = key(str(item["name"]))
+            item_unit_key = unit_key(str(item.get("unit", "")))
+            item_tokens = _tokens(item_name_key)
+            item_stems = {_stem(t) for t in item_tokens}
+            # Allow matching an item's unit token if the user included it in the phrase.
+            item_stems_with_unit = item_stems | ({_stem(item_unit_key)} if item_unit_key else set())
+
+            if re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", item_name_key):
+                matched.append(item)
+                continue
+            if all(qs in item_stems for qs in q_stems):
+                matched.append(item)
+                continue
+            if (
+                trailing_unit
+                and all(qs in item_stems_with_unit for qs in q_stems)
+                and any(qs in item_stems for qs in q_stems)
+            ):
+                # Require at least one real name token match, not only the unit word.
+                matched.append(item)
+        if matched:
+            return matched
+
+    # Tier 4: Fuzzy token matching for minor typos (e.g. "biscuts" -> "Biscuits", "frooty" -> "Frooti Pack").
+    target_term = stripped_term or raw_term
+    q_tokens = _tokens(target_term)
+    if not q_tokens:
+        return []
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for item in items:
+        item_tokens = _tokens(str(item["name"]))
+        if not item_tokens:
+            continue
+        token_scores: list[float] = []
+        all_tokens_close = True
+        for q_tok in q_tokens:
+            if len(q_tok) < 3:
+                best = 1.0 if q_tok in item_tokens else 0.0
+            else:
+                q_s = _stem(q_tok)
+                best = max(
+                    max(
+                        SequenceMatcher(None, q_tok, i_tok).ratio(),
+                        SequenceMatcher(None, q_s, _stem(i_tok)).ratio(),
+                    )
+                    for i_tok in item_tokens
+                )
+            if best < 0.78:
+                all_tokens_close = False
+                break
+            token_scores.append(best)
+        if all_tokens_close and token_scores:
+            scored.append((sum(token_scores) / len(token_scores), item))
+            continue
+
+        # Handle merged/split compound words like "waiwai" vs "wai wai".
+        compact_q = "".join(q_tokens)
+        compact_item = "".join(item_tokens)
+        if len(compact_q) >= 4:
+            ratio = SequenceMatcher(None, compact_q, compact_item).ratio()
+            if ratio >= 0.82:
+                scored.append((ratio, item))
+
+    if not scored:
+        return []
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    best_score = scored[0][0]
+    return [item for score, item in scored if best_score - score < 0.05]
 
 
 def clarify(text: str) -> ToolDecision:
     return ToolDecision(tool_name=None, direct_reply=text)
-
-
-NUMBER = r"(?:\d[\d,]*(?:\.\d{1,2})?)"
-MONEY = rf"(?:(?:rs\.?|npr|रु|₹)\s*)?({NUMBER})"
-UNITS = r"dozens?|dz|pcs?|pieces?|units?|packets?|packs?|boxes|box|cartons?|bags?|sacks?|bottles?|cases?|kg[s]?|grams?|g|litres?|liters?|ml|l|rolls?|jars?|cans?|tins?"
-
-
-def unit_key(unit: str) -> str:
-    value = key(unit).removesuffix("s")
-    return {
-        "pc": "piece",
-        "unit": "piece",
-        "dz": "dozen",
-        "boxe": "box",
-        "packet": "pack",
-        "liter": "l",
-        "litre": "l",
-        "gram": "g",
-    }.get(value, value)
 
 
 def local_command(
@@ -59,7 +228,7 @@ def local_command(
     if reordered:
         text = f"{reordered[1]} {reordered[2]} {reordered[4]} {reordered[3]}"
     sold = re.fullmatch(
-        rf"(?:(?:we|i) )?sold ({NUMBER}) (.+?) to (.+?)( on (?:udharo|credit))?",
+        rf"(?:(?:we|i) )?sold ({NUMBER}) (.+?) to (.+?)((?: (?:and )?(?:on |in |with |as )?(?:paid\b.*|partial\b.*|udharo\b.*|credit\b.*|unpaid\b.*|debt\b.*|cash\b.*|rest\b.*))?)",
         text,
         re.IGNORECASE,
     )
@@ -83,7 +252,7 @@ def local_command(
     if re.match(r"^(?:send|draft|email|whatsapp|message)\b", text, re.IGNORECASE):
         return None
     payment = re.fullmatch(
-        rf"(.+?) (?:paid|settled) {MONEY}(?: rupees)?(?: (?:towards?|for) (?:his |her |their )?(?:udharo|credit|debt))?",
+        rf"(.+?) (?:paid|settled) {MONEY}(?: rupees)?(?: (?:towards?|for) (?:his |her |their )?(?:udharo|credit|debt|balance(?: due)?))?",
         text,
         re.IGNORECASE,
     )
@@ -111,15 +280,19 @@ def local_command(
             r"\b(?:udharo|credit|on tab|pay later|debt|unpaid)\b", tail, re.IGNORECASE
         )
         product = re.split(
-            r"\s+(?:and )?(?:on |in |with |as )?(?:partial(?:ly)?|paid|cash|udharo|credit|tab|pay later|debt|unpaid)\b",
+            r"\s+(?:and )?(?:on |in |with |as )?(?:partial(?:ly)?|paid|cash|udharo|credit|tab|pay later|debt|unpaid|rest\s+on)\b",
             tail,
             maxsplit=1,
             flags=re.IGNORECASE,
         )[0].strip(" ,")
-        unit = re.match(rf"({UNITS}) (?:of )?(.+)$", product, re.IGNORECASE)
-        query = unit[2] if unit else product
-        query = re.sub(r"^of ", "", query, flags=re.IGNORECASE)
-        query = re.sub(r" from (?:us|me)$", "", query, flags=re.IGNORECASE)
+        unit_match = re.match(rf"^({UNITS})\s+(?:of\s+)?(.+)$", product, re.IGNORECASE)
+        if unit_match:
+            spoken_unit: str | None = unit_match.group(1)
+            query = unit_match.group(2)
+        else:
+            query, spoken_unit = _strip_container_and_trailing_unit(product)
+        query = re.sub(r"^(?:of\s+)+", "", query, flags=re.IGNORECASE)
+        query = re.sub(r"\s+from\s+(?:us|me)$", "", query, flags=re.IGNORECASE).strip(" ,")
         matches = candidates(items, query)
         if len(matches) != 1:
             if matches:
@@ -133,27 +306,20 @@ def local_command(
             )
         item = matches[0]
         qty = float(amount.replace(",", ""))
-        stored = unit_key(item["unit"])
-        if unit and unit_key(unit[1]) != stored:
-            if unit_key(unit[1]) == "dozen" and stored in {
-                "piece",
-                "pack",
-                "box",
-                "carton",
-                "bag",
-                "bottle",
-                "case",
-                "roll",
-                "jar",
-                "can",
-                "tin",
-                "sack",
-            }:
-                qty *= 12
-            else:
-                return clarify(
-                    f"{item['name']} is stocked in {item['unit']}. Please enter the quantity in that unit."
-                )
+        stored = unit_key(str(item["unit"]))
+        if spoken_unit:
+            spoken_key = unit_key(spoken_unit)
+            if spoken_key != stored:
+                if spoken_key == "dozen" and stored in _COUNTABLE_UNITS:
+                    qty *= 12
+                elif spoken_key in _CONTAINER_FILLER_UNITS:
+                    # Strip generic container/filler phrasing (e.g. "packets of", "pieces of",
+                    # "boxes of", "bottles of", "packs of", "units of") while preserving the item's true unit.
+                    pass
+                else:
+                    return clarify(
+                        f"{item['name']} is stocked in {item['unit']}. Please enter the quantity in that unit."
+                    )
         if not 0 < qty <= 1_000_000_000:
             return clarify("Please check the quantity.")
         total = line_total(qty, item["selling_price"])
@@ -167,6 +333,8 @@ def local_command(
         status = "udharo" if credit else "paid"
         if paid:
             status = "paid" if cash == total else "partial" if cash else "udharo"
+        elif status == "paid":
+            cash = total
         return ToolDecision(
             "log_sale",
             {
@@ -192,7 +360,14 @@ def local_command(
         if len(matches) != 1:
             return clarify("Please use a unique SKU or add the new item in Stock first.")
         item = matches[0]
-        if measure and unit_key(measure) != unit_key(item["unit"]):
+        if (
+            measure
+            and unit_key(measure) != unit_key(item["unit"])
+            and (
+                unit_key(measure) not in _CONTAINER_FILLER_UNITS
+                or unit_key(item["unit"]) not in _COUNTABLE_UNITS
+            )
+        ):
             return clarify(f"Please use {item['unit']} for {item['name']}.")
         return ToolDecision(
             "log_purchase",

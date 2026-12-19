@@ -23,10 +23,13 @@ export interface PartyContact {
   balance?: number;
   totalPaid?: number;
   totalPurchases?: number;
+  orderCount?: number;
   id: string;
   name: string;
   role: PartyRole;
   phone: string;
+  email?: string;
+  address?: string;
   note: string;
   isFavorite: boolean;
 }

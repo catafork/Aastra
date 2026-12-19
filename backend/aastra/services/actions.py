@@ -253,19 +253,19 @@ def _execute_log_sale(
     if payment_status == "udharo":
         return (
             f"Confirmed. Recorded {format_qty(quantity)} {unit} of {item_name} for "
-            f"{resolved_customer_name} on Udharo for {format_npr_spoken(total_amount)}. "
+            f"{resolved_customer_name} on Credit / Balance Due for {format_npr_spoken(total_amount)}. "
             f"{format_qty(new_qty)} {unit} remain in stock and {resolved_customer_name}'s "
-            f"Udharo balance is now {format_npr_spoken(new_udharo_balance)}."
+            f"balance due is now {format_npr_spoken(new_udharo_balance)}."
         )
     if payment_status == "partial":
         return (
             f"Confirmed. Recorded {format_qty(quantity)} {unit} of {item_name} for "
             f"{resolved_customer_name} totaling {format_npr_spoken(total_amount)}, with "
             f"{format_npr_spoken(paid_amount)} paid and {format_npr_spoken(udharo_amount)} "
-            f"added to Udharo."
+            f"recorded as Credit / Balance Due."
         )
     return (
-        f"Confirmed. Recorded paid sale of {format_qty(quantity)} {unit} of {item_name} "
+        f"Confirmed. Recorded paid cash sale of {format_qty(quantity)} {unit} of {item_name} "
         f"to {resolved_customer_name} for {format_npr_spoken(total_amount)}. "
         f"{format_qty(new_qty)} {unit} remain in stock."
     )
@@ -361,7 +361,7 @@ def _execute_record_payment(
 
     return (
         f"Confirmed. Recorded a payment of {format_npr_spoken(amount)} from {customer_name}. "
-        f"Their remaining Udharo balance is now {format_npr_spoken(new_balance)}."
+        f"Their remaining balance due is now {format_npr_spoken(new_balance)}."
     )
 
 

@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS customers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     phone TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
     address TEXT NOT NULL,
     udharo_balance REAL NOT NULL DEFAULT 0.0,
     total_purchases REAL NOT NULL DEFAULT 0.0,
@@ -185,6 +186,8 @@ def _add_missing_customer_columns(conn: sqlite3.Connection) -> None:
             "ALTER TABLE customers ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0 "
             "CHECK (is_favorite IN (0, 1))"
         )
+    if "email" not in existing:
+        conn.execute("ALTER TABLE customers ADD COLUMN email TEXT NOT NULL DEFAULT ''")
 
 
 def check_database_health(db_path: Path) -> bool:

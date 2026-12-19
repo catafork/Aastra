@@ -122,12 +122,12 @@ def _build_customer_reminder(
     if recent_items:
         items_phrase = ", ".join(recent_items[:3])
         reminder_text = (
-            f"Reminder: {customer_name} has an unpaid Udharo balance of "
+            f"Reminder: {customer_name} has an unpaid balance due of "
             f"{format_npr_spoken(udharo)} (including {items_phrase})."
         )
     else:
         reminder_text = (
-            f"Reminder: {customer_name} has an unpaid Udharo balance of "
+            f"Reminder: {customer_name} has an unpaid balance due of "
             f"{format_npr_spoken(udharo)}."
         )
 
@@ -169,13 +169,23 @@ def _build_system_prompt(
             "inventory item, logging a supplier purchase or operating expense, or drafting a message), "
             "call exactly one mutating tool so it is staged for 1-click user confirmation."
         ),
+        (
+            "PAID-BY-DEFAULT RULE: Always set payment_status='paid' for sales unless the user explicitly "
+            "writes credit wording such as 'on credit', 'unpaid', 'debt', 'pay later', or specifies a "
+            "partial paid amount. Never mention the word 'Udharo' in default replies; use 'Paid (Cash)' "
+            "or 'Credit / Balance Due'."
+        ),
+        (
+            "GROUNDED UNITS RULE: Always preserve the exact unit from Current Inventory (for example, "
+            "'Gallon' for Whole Milk or 'packet' for Biscuits). Never invent a different unit."
+        ),
         "If an item mentioned by the user does not exist in Current Inventory and the user wants to add it, call add_inventory_item.",
         "If tool calling is unavailable, respond with a single JSON object: {\"tool\": \"...\", \"arguments\": {...}}.",
         pulse_summary,
         f"Current Inventory: {'; '.join(inv_catalog) if inv_catalog else 'Empty'}.",
         f"Known Customers: {', '.join(customer_names) if customer_names else 'None'}.",
         f"Low-stock items: {', '.join(low_stock) if low_stock else 'None'}.",
-        f"Open Udharo balances: {', '.join(open_udharo) if open_udharo else 'None'}.",
+        f"Open Credit / Balance Due accounts: {', '.join(open_udharo) if open_udharo else 'None'}.",
     ]
     if reminder is not None:
         lines.append(f"Mentioned customer alert: {reminder.reminder_text}")
@@ -209,6 +219,15 @@ def _find_customer_by_name(
     for cust in customers:
         if str(cust["name"]).lower() == lowered:
             return cust
+    # Single-word first-name shortcut (e.g. "Nitin" -> "Nitin Sharma") only when unambiguous;
+    # multi-word names like "Ramesh Sharma" never merge into "Ramesh Traders".
+    words = lowered.split()
+    if len(words) == 1 and len(words[0]) >= 3:
+        first_matches = [
+            c for c in customers if str(c["name"]).lower().split()[:1] == words
+        ]
+        if len(first_matches) == 1:
+            return first_matches[0]
     if exact_only:
         return None
     possible = [c for c in customers if lowered in str(c["name"]).lower()]
@@ -341,21 +360,21 @@ def handle_chat_turn(
                 if reminder is not None and reminder.recent_unpaid_items:
                     items_clause = f" for {', '.join(reminder.recent_unpaid_items[:3])}"
                 reply = (
-                    f"{matched_cust['name']} currently owes {format_npr(bal)} in Udharo"
+                    f"{matched_cust['name']} currently has a Credit / Balance Due of {format_npr(bal)}"
                     f"{items_clause} (total purchases {format_npr(total_purchases)})."
                 )
                 tts_text = (
-                    f"{matched_cust['name']} owes {format_npr_spoken(bal)} in Udharo"
+                    f"{matched_cust['name']} has a balance due of {format_npr_spoken(bal)}"
                     f"{items_clause}, with total purchases of {format_npr_spoken(total_purchases)}."
                 )
                 hud_state = "alert"
             else:
                 reply = (
-                    f"{matched_cust['name']} has no unpaid Udharo. "
+                    f"{matched_cust['name']} has no outstanding balance due. "
                     f"Total purchases are {format_npr(total_purchases)}."
                 )
                 tts_text = (
-                    f"{matched_cust['name']} has no unpaid Udharo. "
+                    f"{matched_cust['name']} has no outstanding balance due. "
                     f"Total purchases are {format_npr_spoken(total_purchases)}."
                 )
             detail = get_customer_detail(db_path, int(matched_cust["id"]))
@@ -464,6 +483,15 @@ def handle_chat_turn(
         elif line_total(quantity, matched_item["selling_price"]) <= 0:
             reply = tts_text = f"Set a selling price for {matched_item['name']} in Stock before recording a sale."
             hud_state = "alert"
+        elif quantity > float(matched_item["quantity"]):
+            available_qty = float(matched_item["quantity"])
+            reply = (
+                f"Cannot record sale of {format_qty(quantity)} {matched_item['unit']} of "
+                f"{matched_item['name']}: only {format_qty(available_qty)} {matched_item['unit']} "
+                "currently available in stock. Inventory was not changed."
+            )
+            tts_text = reply
+            hud_state = "alert"
         else:
             current_qty = float(matched_item["quantity"])
             unit_price = float(matched_item["selling_price"])
@@ -484,8 +512,13 @@ def handle_chat_turn(
             resolved_cust_name = str(existing_cust["name"]) if existing_cust else customer_name
             current_udharo = float(existing_cust["udharo_balance"]) if existing_cust else 0.0
 
+            payment_label = (
+                "Credit / Balance Due"
+                if payment_status == "udharo"
+                else ("Partial Payment" if payment_status == "partial" else "Paid (Cash)")
+            )
             summary_text = (
-                f"Log {payment_status} sale: {format_qty(quantity)} {matched_item['unit']} of "
+                f"Log {payment_label} sale: {format_qty(quantity)} {matched_item['unit']} of "
                 f"{matched_item['name']} to {resolved_cust_name} for {format_npr(total_amount)}"
             )
             diff_preview = {
@@ -520,16 +553,30 @@ def handle_chat_turn(
                 diff_preview=diff_preview,
             )
             hud_state = "awaiting_confirmation"
-            reply = (
-                f"Ready to record {format_qty(quantity)} {matched_item['unit']} of "
-                f"{matched_item['name']} for {resolved_cust_name} ({payment_status}) "
-                f"totaling {format_npr(total_amount)}. Please confirm to apply."
-            )
-            tts_text = (
-                f"I prepared a {payment_status} sale of {format_qty(quantity)} "
-                f"{matched_item['unit']} of {matched_item['name']} for {resolved_cust_name} "
-                f"totaling {format_npr_spoken(total_amount)}. Tap confirm to save it."
-            )
+            if payment_status == "partial":
+                reply = (
+                    f"Ready to record {format_qty(quantity)} {matched_item['unit']} of "
+                    f"{matched_item['name']} for {resolved_cust_name} totaling {format_npr(total_amount)} "
+                    f"({format_npr(paid_amount)} paid, {format_npr(udharo_amount)} Credit / Balance Due). "
+                    "Please confirm to apply."
+                )
+                tts_text = (
+                    f"I prepared a partial payment sale of {format_qty(quantity)} "
+                    f"{matched_item['unit']} of {matched_item['name']} for {resolved_cust_name} "
+                    f"totaling {format_npr_spoken(total_amount)}, with {format_npr_spoken(paid_amount)} "
+                    f"paid and {format_npr_spoken(udharo_amount)} as balance due. Tap confirm to save it."
+                )
+            else:
+                reply = (
+                    f"Ready to record {format_qty(quantity)} {matched_item['unit']} of "
+                    f"{matched_item['name']} for {resolved_cust_name} ({payment_label}) "
+                    f"totaling {format_npr(total_amount)}. Please confirm to apply."
+                )
+                tts_text = (
+                    f"I prepared a {payment_label.lower()} sale of {format_qty(quantity)} "
+                    f"{matched_item['unit']} of {matched_item['name']} for {resolved_cust_name} "
+                    f"totaling {format_npr_spoken(total_amount)}. Tap confirm to save it."
+                )
 
     elif tool_name == "record_payment":
         customer_name = str(args.get("customer_name", "")).strip()
@@ -544,7 +591,7 @@ def handle_chat_turn(
             current_balance = round(float(matched_cust["udharo_balance"]), 2)
             new_balance = round(max(0.0, current_balance - amount), 2)
             summary_text = (
-                f"Record Udharo payment of {format_npr(amount)} from {matched_cust['name']}"
+                f"Record balance payment of {format_npr(amount)} from {matched_cust['name']}"
             )
             diff_preview = {
                 "customer_name": matched_cust["name"],
@@ -566,12 +613,12 @@ def handle_chat_turn(
             hud_state = "awaiting_confirmation"
             reply = (
                 f"Ready to record a payment of {format_npr(amount)} from {matched_cust['name']}. "
-                f"Udharo balance will drop from {format_npr(current_balance)} to {format_npr(new_balance)}. "
+                f"Balance due will drop from {format_npr(current_balance)} to {format_npr(new_balance)}. "
                 "Please confirm to apply."
             )
             tts_text = (
                 f"I prepared a payment of {format_npr_spoken(amount)} from {matched_cust['name']}, "
-                f"bringing their Udharo balance to {format_npr_spoken(new_balance)}. Tap confirm to save."
+                f"bringing their balance due to {format_npr_spoken(new_balance)}. Tap confirm to save."
             )
 
     elif tool_name == "update_stock":
