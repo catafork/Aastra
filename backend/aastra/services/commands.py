@@ -279,8 +279,16 @@ def local_command(
         credit = re.search(
             r"\b(?:udharo|credit|on tab|pay later|debt|unpaid)\b", tail, re.IGNORECASE
         )
+        inline_price_match = re.search(
+            rf"(?:\b(?:at|@|price)\s+|for\s+){MONEY}\s*(?:each|per\s+(?:{UNITS})|/({UNITS}))?\b",
+            tail,
+            re.IGNORECASE,
+        )
+        inline_unit_price: float | None = None
+        if inline_price_match and not (paid and inline_price_match.start() == paid.start()):
+            inline_unit_price = float(inline_price_match.group(1).replace(",", ""))
         product = re.split(
-            r"\s+(?:and )?(?:on |in |with |as )?(?:partial(?:ly)?|paid|cash|udharo|credit|tab|pay later|debt|unpaid|rest\s+on)\b",
+            r"\s+(?:and )?(?:at|@|for|price|on |in |with |as )?(?:partial(?:ly)?|paid|cash|udharo|credit|tab|pay later|debt|unpaid|rest\s+on)\b|\s+(?:at|@)\s+(?:rs\.?|npr|रु|₹)?\s*\d",
             tail,
             maxsplit=1,
             flags=re.IGNORECASE,
@@ -294,8 +302,20 @@ def local_command(
                     + ", ".join(i["name"] for i in matches[:5])
                     + ". Please repeat the sale with its SKU."
                 )
-            return clarify(
-                f"I couldn't find {query}. Check the name or SKU in Stock. Nothing was saved."
+            qty_val = float(amount.replace(",", ""))
+            status = "udharo" if credit else "paid"
+            return ToolDecision(
+                "log_sale",
+                {
+                    "customer_name": buyer,
+                    "item_name": query,
+                    "quantity": qty_val,
+                    "unit": spoken_unit or "units",
+                    "payment_status": status,
+                    "paid_amount": float(paid[1].replace(",", "")) if paid else 0.0,
+                    "inline_unit_price": inline_unit_price,
+                    "item_not_found": True,
+                },
             )
         item = matches[0]
         qty = float(amount.replace(",", ""))
@@ -317,9 +337,14 @@ def local_command(
                     )
         if not 0 < qty <= 1_000_000_000:
             return clarify("Please check the quantity.")
-        total = line_total(qty, item["selling_price"])
+        effective_price = (
+            inline_unit_price
+            if (inline_unit_price is not None and inline_unit_price > 0 and float(item["selling_price"]) <= 0)
+            else float(item["selling_price"])
+        )
+        total = line_total(qty, effective_price)
         cash = float(paid[1].replace(",", "")) if paid else 0.0
-        if paid and cash > total:
+        if paid and total > 0 and cash > total:
             return clarify(
                 "Payment exceeds the sale total. Check the paid amount and selling price."
             )
@@ -327,7 +352,7 @@ def local_command(
             return clarify("Please include the paid amount in the sale.")
         status = "udharo" if credit else "paid"
         if paid:
-            status = "paid" if cash == total else "partial" if cash else "udharo"
+            status = "paid" if (total > 0 and cash == total) else "partial" if cash else "udharo"
         elif status == "paid":
             cash = total
         return ToolDecision(
@@ -338,6 +363,7 @@ def local_command(
                 "quantity": qty,
                 "payment_status": status,
                 "paid_amount": cash,
+                "inline_unit_price": inline_unit_price,
             },
         )
 

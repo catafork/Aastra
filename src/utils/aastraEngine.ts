@@ -49,9 +49,10 @@ export interface InventoryItem {
 
 export interface LedgerEntry {
   paidAmount?: number;
+  cogs?: number;
   isPayment?: boolean;
   customerId?: string;
-  items?: Array<{unit?: string; name: string; quantity: number; unit_price: number; total: number}>;
+  items?: Array<{unit?: string; name: string; quantity: number; unit_price: number; unit_cost?: number; total: number}>;
   id: string;
   date: string;
   description: string;
@@ -271,6 +272,8 @@ export interface AccountingTotals {
   netPurchases: number;
   expenses: number;
   otherIncome: number;
+  cogs: number;
+  estimatedProfit: number;
   totalInflow: number;
   totalOutflow: number;
   grossProfit: number;
@@ -1117,17 +1120,38 @@ export function analyzeInvoiceIssues(lines: InvoiceLineItem[]): {
   };
 }
 
+function entryCogsPaisa(entry: LedgerEntry): number {
+  if (typeof entry.cogs === 'number' && Number.isFinite(entry.cogs) && entry.cogs > 0) {
+    return Math.round(entry.cogs * 100);
+  }
+  if (!entry.items) return 0;
+  let sum = 0;
+  for (const item of entry.items) {
+    if (typeof item.unit_cost === 'number' && item.unit_cost > 0 && item.quantity > 0) {
+      sum += Math.round(item.unit_cost * item.quantity * 100);
+    }
+  }
+  return sum;
+}
+
 export function computeAccountingTotals(ledger: LedgerEntry[]): AccountingTotals {
   // Accumulate integer paisa. A later Udharo payment adds cash only.
+  // Stock purchases lower cash flow without falsely reducing COGS-aware estimated profit.
   const sums = new Map<LedgerCategory, number>();
   let cashIn = 0;
   let cashOut = 0;
+  let cogsPaisa = 0;
   for (const entry of ledger) {
     const cash = Math.round((entry.paidAmount ?? entry.amount) * 100);
     if (isCashInflowCategory(entry.category)) cashIn += cash;
     else cashOut += cash;
     if (!entry.isPayment) {
       sums.set(entry.category, (sums.get(entry.category) ?? 0) + Math.round(entry.amount * 100));
+    }
+    if (entry.category === 'Sale') {
+      cogsPaisa += entryCogsPaisa(entry);
+    } else if (entry.category === 'Sales Return') {
+      cogsPaisa -= entryCogsPaisa(entry);
     }
   }
   const sum = (category: LedgerCategory) => sums.get(category) ?? 0;
@@ -1137,11 +1161,14 @@ export function computeAccountingTotals(ledger: LedgerEntry[]): AccountingTotals
   const purchaseReturns = sum('Purchase Return') / 100;
   const expenses = sum('Expense') / 100;
   const otherIncome = sum('Other Income') / 100;
-  const netSales = (sum('Sale') - sum('Sales Return')) / 100;
+  const netSalesPaisa = sum('Sale') - sum('Sales Return');
+  const netSales = netSalesPaisa / 100;
   const netPurchases = (sum('Purchase') - sum('Purchase Return')) / 100;
   const totalInflow = cashIn / 100;
   const totalOutflow = cashOut / 100;
-  const grossProfit = (sum('Sale') - sum('Sales Return') - sum('Purchase') + sum('Purchase Return')) / 100;
+  const cogs = cogsPaisa / 100;
+  const estimatedProfit = (netSalesPaisa - cogsPaisa - sum('Expense')) / 100;
+  const grossProfit = (netSalesPaisa - sum('Purchase') + sum('Purchase Return')) / 100;
   const netCashFlow = (cashIn - cashOut) / 100;
 
   return {
@@ -1153,6 +1180,8 @@ export function computeAccountingTotals(ledger: LedgerEntry[]): AccountingTotals
     netPurchases,
     expenses,
     otherIncome,
+    cogs,
+    estimatedProfit,
     totalInflow,
     totalOutflow,
     grossProfit,

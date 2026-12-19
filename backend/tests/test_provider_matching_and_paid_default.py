@@ -128,36 +128,26 @@ def test_grounded_matching_strips_container_noise_preserves_units_and_converts_d
     """Natural phrases match real SQLite items, preserve true units, handle typos, and convert dozens."""
     # 1. "Nitin bought 15 dozens of biscuits" -> 180 packet of Biscuits (Rs. 4,500), Paid by default
     r1 = client.post("/api/chat", json={"message": "Nitin bought 15 dozens of biscuits"}).json()
-    a1 = r1["pending_action"]
-    assert a1 is not None, r1["reply"]
-    assert a1["diff_preview"]["item_name"] == "Biscuits"
-    assert a1["diff_preview"]["unit"] == "packet"
-    assert a1["diff_preview"]["total_amount_npr"] == 4500.0
-    assert a1["diff_preview"]["quantity_before"] - a1["diff_preview"]["quantity_after"] == 180.0
-    assert a1["diff_preview"]["payment_status"] == "paid"
-    assert a1["diff_preview"]["paid_amount_npr"] == 4500.0
-    assert a1["diff_preview"]["udharo_amount_npr"] == 0.0
-    assert client.post(f"/api/actions/{a1['id']}/confirm").status_code == 200
+    assert r1["auto_executed"] is True, r1["reply"]
+    assert "Biscuits" in r1["reply"]
+    assert "packet" in r1["reply"]
+    assert "4,500" in r1["reply"]
+    assert "180" in r1["reply"]
+    assert "Paid (Cash)" in r1["reply"]
 
     # 2. "Ramesh bought 5 packets of biscuits" -> 5 packet of Biscuits (Rs. 125)
     r2 = client.post("/api/chat", json={"message": "Ramesh bought 5 packets of biscuits"}).json()
-    a2 = r2["pending_action"]
-    assert a2 is not None, r2["reply"]
-    assert a2["diff_preview"]["item_name"] == "Biscuits"
-    assert a2["diff_preview"]["unit"] == "packet"
-    assert a2["diff_preview"]["total_amount_npr"] == 125.0
-    assert client.post(f"/api/actions/{a2['id']}/confirm").status_code == 200
+    assert r2["auto_executed"] is True, r2["reply"]
+    assert "Biscuits" in r2["reply"]
+    assert "125" in r2["reply"]
 
     # 3. "Nitin bought 5 Whole Milk Gallon" -> matches Whole Milk and preserves true unit "Gallon"
     r3 = client.post("/api/chat", json={"message": "Nitin bought 5 Whole Milk Gallon"}).json()
-    a3 = r3["pending_action"]
-    assert a3 is not None, r3["reply"]
-    assert a3["diff_preview"]["item_name"] == "Whole Milk"
-    assert a3["diff_preview"]["unit"] == "Gallon"
+    assert r3["auto_executed"] is True, r3["reply"]
+    assert "Whole Milk" in r3["reply"]
     assert "packet" not in r3["reply"].lower()
     assert "gallon" in r3["reply"].lower()
-    assert a3["diff_preview"]["total_amount_npr"] == 1750.0
-    assert client.post(f"/api/actions/{a3['id']}/confirm").status_code == 200
+    assert "1,750" in r3["reply"]
 
     # 4. Container filler noise + singular + minor typo ("pieces of biscuit", "packets of biscuts", "boxes of Frooti")
     for prompt, expected_item, expected_unit, expected_qty in [
@@ -167,15 +157,11 @@ def test_grounded_matching_strips_container_noise_preserves_units_and_converts_d
         ("Nitin bought 2 gallons of whole milk", "Whole Milk", "Gallon", 2.0),
     ]:
         resp = client.post("/api/chat", json={"message": prompt}).json()
-        action = resp["pending_action"]
-        assert action is not None, f"Failed for '{prompt}': {resp['reply']}"
-        assert action["diff_preview"]["item_name"] == expected_item
-        assert action["diff_preview"]["unit"] == expected_unit
-        assert (
-            round(action["diff_preview"]["quantity_before"] - action["diff_preview"]["quantity_after"], 2)
-            == expected_qty
-        )
-        assert client.post(f"/api/actions/{action['id']}/cancel").status_code == 200
+        assert resp["auto_executed"] is True, f"Failed for '{prompt}': {resp['reply']}"
+        assert expected_item in resp["reply"]
+        assert expected_unit.lower() in resp["reply"].lower()
+        assert f"{int(expected_qty)} {expected_unit}" in resp["reply"]
+        assert client.post(f"/api/actions/{resp['undo_action_id']}/undo").status_code == 200
 
 
 def test_paid_by_default_without_udharo_and_explicit_credit_or_partial_payment(
@@ -189,19 +175,10 @@ def test_paid_by_default_without_udharo_and_explicit_credit_or_partial_payment(
     paid_stage = client.post(
         "/api/chat", json={"message": "Nitin bought 2 Whole Milk Gallon"}
     ).json()
+    assert paid_stage["auto_executed"] is True
     assert "udharo" not in paid_stage["reply"].lower()
     assert "udharo" not in paid_stage["tts_text"].lower()
-    paid_action = paid_stage["pending_action"]
-    assert paid_action is not None
-    assert paid_action["diff_preview"]["customer_name"] == "Nitin Sharma"
-    assert paid_action["diff_preview"]["payment_status"] == "paid"
-    assert paid_action["diff_preview"]["paid_amount_npr"] == 700.0
-    assert paid_action["diff_preview"]["udharo_amount_npr"] == 0.0
-
-    paid_confirm = client.post(f"/api/actions/{paid_action['id']}/confirm").json()
-    assert "udharo" not in paid_confirm["tts_text"].lower()
     assert "/" not in paid_stage["tts_text"] and "(" not in paid_stage["tts_text"]
-    assert "/" not in paid_confirm["tts_text"] and "(" not in paid_confirm["tts_text"]
 
     nitin_after_paid = client.get(f"/api/customers/{nitin['id']}").json()
     assert nitin_after_paid["balance_due"] == 0.0
@@ -212,32 +189,20 @@ def test_paid_by_default_without_udharo_and_explicit_credit_or_partial_payment(
     credit_stage = client.post(
         "/api/chat", json={"message": "Nitin Sharma bought 2 Whole Milk Gallon on credit"}
     ).json()
+    assert credit_stage["auto_executed"] is True
     assert "udharo" not in credit_stage["reply"].lower()
     assert "credit" in credit_stage["reply"].lower() or "balance due" in credit_stage["reply"].lower()
-    credit_action = credit_stage["pending_action"]
-    assert credit_action is not None
-    assert credit_action["diff_preview"]["payment_status"] == "udharo"
-    assert credit_action["diff_preview"]["paid_amount_npr"] == 0.0
-    assert credit_action["diff_preview"]["udharo_amount_npr"] == 700.0
-
-    credit_confirm = client.post(f"/api/actions/{credit_action['id']}/confirm").json()
-    assert "udharo" not in credit_confirm["tts_text"].lower()
-    assert "/" not in credit_confirm["tts_text"]
-    assert "balance due" in credit_confirm["tts_text"].lower() or "credit" in credit_confirm["tts_text"].lower()
+    assert "udharo" not in credit_stage["tts_text"].lower()
+    assert "/" not in credit_stage["tts_text"]
 
     # 3. Explicit partial payment ("paid Rs. 500 rest on credit") -> 5 * 350 = 1750, paid 500, due 1250
-    partial_stage = client.post(
+    partial_confirm = client.post(
         "/api/chat",
         json={"message": "Nitin Sharma bought 5 Whole Milk Gallon paid Rs. 500 rest on credit"},
     ).json()
-    assert "udharo" not in partial_stage["reply"].lower()
-    partial_action = partial_stage["pending_action"]
-    assert partial_action is not None
-    assert partial_action["diff_preview"]["payment_status"] == "partial"
-    assert partial_action["diff_preview"]["paid_amount_npr"] == 500.0
-    assert partial_action["diff_preview"]["udharo_amount_npr"] == 1250.0
-
-    partial_confirm = client.post(f"/api/actions/{partial_action['id']}/confirm").json()
+    assert partial_confirm["auto_executed"] is True
+    assert "udharo" not in partial_confirm["reply"].lower()
+    assert "500" in partial_confirm["reply"] and "1,250" in partial_confirm["reply"]
     assert "udharo" not in partial_confirm["tts_text"].lower()
 
     nitin_final = client.get(f"/api/customers/{nitin['id']}").json()
@@ -250,11 +215,10 @@ def test_paid_by_default_without_udharo_and_explicit_credit_or_partial_payment(
         "Himalayan Mart bought 4 packets of biscuits as debt",
     ):
         resp = client.post("/api/chat", json={"message": phrase}).json()
-        act = resp["pending_action"]
-        assert act is not None, resp["reply"]
-        assert act["diff_preview"]["payment_status"] == "udharo"
+        assert resp["auto_executed"] is True, resp["reply"]
+        assert "credit" in resp["reply"].lower() or "balance due" in resp["reply"].lower()
         assert "udharo" not in resp["reply"].lower()
-        assert client.post(f"/api/actions/{act['id']}/cancel").status_code == 200
+        assert client.post(f"/api/actions/{resp['undo_action_id']}/undo").status_code == 200
 
 
 def test_negative_stock_sale_is_blocked_immediately_with_live_quantity_and_unit(

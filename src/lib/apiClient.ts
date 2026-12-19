@@ -131,6 +131,8 @@ export interface AastraChatResponse {
   reply: string;
   session_id: string;
   pending_action: AastraPendingAction | null;
+  auto_executed?: boolean;
+  undo_action_id?: number | null;
   customer_reminder: {
     customer_name: string;
     udharo_balance: number;
@@ -177,6 +179,15 @@ export interface AastraLiveState {
     suggestions: Array<{ id: string; title: string; description: string; suggested_prompt: string }>;
   };
   loanReadiness?: AastraLoanReadiness;
+  financialSummary?: {
+    net_sales_npr?: number;
+    net_cash_flow_npr?: number;
+    estimated_profit_npr?: number;
+    cost_of_goods_sold_npr?: number;
+    operating_expenses_npr?: number;
+    inventory_asset_value_npr?: number;
+    receivables_npr?: number;
+  } | null;
   customersSummary?: {
     total_customers: number;
     customers_with_udharo: number;
@@ -202,11 +213,19 @@ export async function apiFetchWorkspace(): Promise<{
 // ---- Live AASTRA Python Backend Bridge (`/api/aastra/*`) ----
 export async function apiAastraChat(
   message: string,
-  sessionId = 'web-workspace'
+  sessionId = 'web-workspace',
+  customerId?: number | null
 ): Promise<AastraChatResponse> {
+  const payload: { message: string; session_id: string; customer_id?: number } = {
+    message,
+    session_id: sessionId,
+  };
+  if (typeof customerId === 'number' && Number.isFinite(customerId)) {
+    payload.customer_id = customerId;
+  }
   return apiRequest<AastraChatResponse>('/api/aastra/api/chat', {
     method: 'POST',
-    body: JSON.stringify({ message, session_id: sessionId }),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -217,6 +236,17 @@ export async function apiAastraConfirmAction(actionId: number): Promise<{
 }> {
   return apiRequest<{ status: string; hud_state: string; tts_text: string }>(
     `/api/aastra/api/actions/${actionId}/confirm`,
+    { method: 'POST' }
+  );
+}
+
+export async function apiAastraUndoAction(actionId: number): Promise<{
+  status: string;
+  hud_state: string;
+  tts_text: string;
+}> {
+  return apiRequest<{ status: string; hud_state: string; tts_text: string }>(
+    `/api/aastra/api/actions/${actionId}/undo`,
     { method: 'POST' }
   );
 }

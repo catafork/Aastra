@@ -4,18 +4,15 @@ from fastapi.testclient import TestClient
 def test_customer_bought_dozens(client: TestClient) -> None:
     # Seeded Biscuits has 240 packets at Rs. 25 each; 15 dozens = 180 packets -> Rs. 4,500.
     reply = client.post("/api/chat", json={"message": "Nitin Sharma bought 15 dozens of biscuits"}).json()
-    action = reply["pending_action"]
-    assert action, reply["reply"]
-    assert client.post(f"/api/actions/{action['id']}/confirm").is_success
+    assert reply["auto_executed"] is True, reply["reply"]
+    assert reply["undo_action_id"] is not None
     items = [i for c in client.get("/api/inventory").json()["categories"] for i in c["items"]]
-    assert [i["quantity"] for i in items if i["name"] == "Biscuits"] == [60], action
+    assert [i["quantity"] for i in items if i["name"] == "Biscuits"] == [60], reply
     sales = client.get("/api/transactions", params={"tx_type": "sale"}).json()["transactions"]
     assert any(s["vendor_or_customer"] == "Nitin Sharma" and s["total_amount"] == 4500 for s in sales)
 
 
 def test_isolation_replay_and_partial_payment(client: TestClient) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
     owner = {"x-aastra-workspace": "a" * 64}
     other = {"x-aastra-workspace": "b" * 64}
     assert client.get("/api/inventory", headers=owner).json()["categories"] == []
@@ -36,20 +33,18 @@ def test_isolation_replay_and_partial_payment(client: TestClient) -> None:
     assert created.status_code == 201
     assert client.get("/api/inventory", headers=other).json()["categories"] == []
 
-    def stage(message: str) -> int:
-        res = client.post("/api/chat", headers=owner, json={"message": message}).json()
-        return int(res["pending_action"]["id"])
+    sale_res = client.post(
+        "/api/chat", headers=owner, json={"message": "Nitin bought 3 biscuits paid 2.50"}
+    ).json()
+    assert sale_res["auto_executed"] is True
+    sale_id = int(sale_res["undo_action_id"])
+    assert client.post(f"/api/actions/{sale_id}/undo", headers=other).status_code == 404
+    assert client.post(f"/api/actions/{sale_id}/confirm", headers=owner).status_code == 409
 
-    sale_id = stage("Nitin bought 3 biscuits paid 2.50")
-    assert client.post(f"/api/actions/{sale_id}/confirm", headers=other).status_code == 404
-
-    def confirm(_: int) -> int:
-        return int(client.post(f"/api/actions/{sale_id}/confirm", headers=owner).status_code)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        assert sorted(pool.map(confirm, (1, 2))) == [200, 409]
-    payment_id = stage("Nitin paid 1.01")
-    assert client.post(f"/api/actions/{payment_id}/confirm", headers=owner).is_success
+    pay_res = client.post(
+        "/api/chat", headers=owner, json={"message": "Nitin paid 1.01"}
+    ).json()
+    assert pay_res["auto_executed"] is True
     customer = client.get("/api/customers", headers=owner).json()["customers"][0]
     assert customer["udharo_balance"] == 6.24
     assert customer["total_paid"] == 3.51
@@ -74,9 +69,11 @@ def test_ambiguity_missing_price_and_duplicate_guard(client: TestClient) -> None
     ).status_code == 201
 
     for message in ("Nitin bought 2 tea", "Nitin bought 2 tea green", "Nitin bought 2 tea blue"):
-        assert not client.post("/api/chat", json={"message": message}).json()["pending_action"]
+        resp = client.post("/api/chat", json={"message": message, "session_id": f"s-{message}"}).json()
+        assert not resp["pending_action"]
+        assert not resp["auto_executed"]
     sale = client.post("/api/chat", json={"message": "Ramesh Traders bought Tea Red at 2 quantity"}).json()
-    assert client.post(f"/api/actions/{sale['pending_action']['id']}/confirm").is_success
+    assert sale["auto_executed"] is True
     assert (
         client.post("/api/inventory", json={"name": "Tea   RED", "quantity": 10}).status_code == 409
     )

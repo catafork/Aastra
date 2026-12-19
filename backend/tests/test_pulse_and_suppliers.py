@@ -64,9 +64,7 @@ def test_business_pulse_reacts_immediately_to_live_db_changes(client: TestClient
         json={"message": "Add 22 packets of Wai Wai Noodles"},
     )
     assert restock_chat.status_code == 200
-    action_id = restock_chat.json()["pending_action"]["id"]
-    confirm_restock = client.post(f"/api/actions/{action_id}/confirm")
-    assert confirm_restock.status_code == 200
+    assert restock_chat.json()["auto_executed"] is True
 
     # 2. Record a new Udharo sale for Ramesh Traders (12 packs of Frooti = Rs. 1,440).
     sale_chat = client.post(
@@ -74,9 +72,7 @@ def test_business_pulse_reacts_immediately_to_live_db_changes(client: TestClient
         json={"message": "Ramesh Traders took 12 packs of Frooti on udharo"},
     )
     assert sale_chat.status_code == 200
-    sale_action_id = sale_chat.json()["pending_action"]["id"]
-    confirm_sale = client.post(f"/api/actions/{sale_action_id}/confirm")
-    assert confirm_sale.status_code == 200
+    assert sale_chat.json()["auto_executed"] is True
 
     resp = client.get("/api/suggestions")
     assert resp.status_code == 200

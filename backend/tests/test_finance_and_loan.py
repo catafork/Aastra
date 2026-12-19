@@ -33,7 +33,12 @@ def test_transactions_space_lists_confirmed_transactions_and_totals(client: Test
     assert summary["corrected_count"] == 0
     assert summary["total_revenue_npr"] == 6950.0
     assert summary["total_expenses_npr"] == 2750.0
-    assert summary["net_profit_npr"] == 4200.0
+    assert summary["cost_of_goods_sold_npr"] == 5530.0
+    assert summary["operating_expenses_npr"] == 850.0
+    assert summary["net_sales_npr"] == 6950.0
+    assert summary["net_cash_flow_npr"] == 2750.0
+    assert summary["estimated_profit_npr"] == 570.0
+    assert summary["net_profit_npr"] == 570.0
 
     transactions = body["transactions"]
     assert len(transactions) == 5
@@ -64,7 +69,12 @@ def test_loan_readiness_seeded_gold_tier_math_factors_and_improvements(
     # Deterministic financial metrics from minimal seeded NPR data.
     assert body["total_revenue"] == 6950.0
     assert body["total_expenses"] == 2750.0
-    assert body["net_profit"] == 4200.0
+    assert body["cost_of_goods_sold"] == 5530.0
+    assert body["operating_expenses"] == 850.0
+    assert body["net_sales"] == 6950.0
+    assert body["net_cash_flow"] == 2750.0
+    assert body["estimated_profit"] == 570.0
+    assert body["net_profit"] == 570.0
     assert body["inventory_asset_value"] == 18216.0
     assert body["total_udharo_receivable"] == 1450.0
 

@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     subtotal REAL NOT NULL DEFAULT 0.0,
     tax REAL NOT NULL DEFAULT 0.0,
     total_amount REAL NOT NULL DEFAULT 0.0,
+    cost_of_goods_sold REAL NOT NULL DEFAULT 0.0,
     bill_number TEXT,
     bill_date TEXT,
     bill_image_path TEXT,
@@ -107,7 +108,8 @@ CREATE TABLE IF NOT EXISTS pending_actions (
     summary_text TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     diff_preview_json TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('pending', 'confirmed', 'cancelled')),
+    undo_meta_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL CHECK (status IN ('pending', 'confirmed', 'cancelled', 'undone')),
     created_at TEXT NOT NULL,
     resolved_at TEXT
 );
@@ -171,6 +173,63 @@ def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
     conn.execute("PRAGMA foreign_keys = ON;")
     _add_missing_customer_columns(conn)
+    _add_missing_transaction_columns(conn)
+    _migrate_pending_actions_table(conn)
+
+
+def _add_missing_transaction_columns(conn: sqlite3.Connection) -> None:
+    """Additively migrate transactions table for COGS tracking."""
+    existing = {str(row[1]) for row in conn.execute("PRAGMA table_info(transactions)")}
+    if "cost_of_goods_sold" not in existing:
+        conn.execute(
+            "ALTER TABLE transactions ADD COLUMN cost_of_goods_sold REAL NOT NULL DEFAULT 0.0"
+        )
+
+
+def _migrate_pending_actions_table(conn: sqlite3.Connection) -> None:
+    """Add undo_meta_json and allow 'undone' status on existing pending_actions tables."""
+    existing_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(pending_actions)")}
+    table_sql_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='pending_actions'"
+    ).fetchone()
+    table_sql = str(table_sql_row[0]) if table_sql_row else ""
+    if "undo_meta_json" in existing_cols and "'undone'" in table_sql:
+        return
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS pending_actions_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            action_type TEXT NOT NULL CHECK (
+                action_type IN (
+                    'update_stock',
+                    'log_sale',
+                    'record_payment',
+                    'send_message',
+                    'record_bill'
+                )
+            ),
+            summary_text TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            diff_preview_json TEXT NOT NULL,
+            undo_meta_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL CHECK (status IN ('pending', 'confirmed', 'cancelled', 'undone')),
+            created_at TEXT NOT NULL,
+            resolved_at TEXT
+        );
+        INSERT INTO pending_actions_new (
+            id, action_type, summary_text, payload_json, diff_preview_json,
+            undo_meta_json, status, created_at, resolved_at
+        )
+        SELECT
+            id, action_type, summary_text, payload_json, diff_preview_json,
+            '{}', status, created_at, resolved_at
+        FROM pending_actions;
+        DROP TABLE pending_actions;
+        ALTER TABLE pending_actions_new RENAME TO pending_actions;
+        """
+    )
+    conn.execute("PRAGMA foreign_keys = ON;")
 
 
 def _add_missing_customer_columns(conn: sqlite3.Connection) -> None:

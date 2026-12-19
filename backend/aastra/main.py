@@ -54,7 +54,11 @@ from aastra.schemas import (
     VoiceRequest,
 )
 from aastra.seed import ensure_seeded_database, reset_and_seed_database
-from aastra.services.actions import cancel_pending_action, confirm_pending_action
+from aastra.services.actions import (
+    cancel_pending_action,
+    confirm_pending_action,
+    undo_confirmed_action,
+)
 from aastra.services.alerts import get_active_alerts
 from aastra.services.bills import process_bill_upload
 from aastra.services.brain import handle_chat_turn
@@ -324,12 +328,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/chat", response_model=ChatResponse, tags=["AASTRA Brain"])
     def chat_with_aastra(body: ChatRequest) -> ChatResponse:
-        """Ask AASTRA a question or stage a single Pending Action for 1-click approval."""
+        """Ask AASTRA a question or auto-execute a clear single command with 1-click Undo."""
         return handle_chat_turn(
             workspace.get(),
             runtime_settings,
             message=body.message,
             session_id=body.session_id,
+            customer_id=body.customer_id,
         )
 
     @app.post("/api/voice", response_model=ChatResponse, tags=["AASTRA Brain"])
@@ -359,6 +364,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def cancel_action(action_id: int) -> ActionResolutionResponse:
         """Cancel a staged Pending Action cleanly without mutating any factory data."""
         return cancel_pending_action(workspace.get(), action_id)
+
+    @app.post(
+        "/api/actions/{action_id}/undo",
+        response_model=ActionResolutionResponse,
+        tags=["Confirmation Gate"],
+    )
+    def undo_action(action_id: int) -> ActionResolutionResponse:
+        """Atomically reverse a previously confirmed action and return fresh state."""
+        return undo_confirmed_action(workspace.get(), action_id)
 
     @app.get("/api/messages", response_model=MessagesOutboxResponse, tags=["Messages Outbox"])
     def messages_outbox() -> MessagesOutboxResponse:

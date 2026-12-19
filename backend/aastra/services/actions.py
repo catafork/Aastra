@@ -116,7 +116,7 @@ def _find_or_create_customer(
 
 def _execute_log_sale(
     conn: sqlite3.Connection, payload: dict[str, Any], now_iso: str
-) -> str:
+) -> tuple[str, dict[str, Any]]:
     customer_name = str(payload["customer_name"]).strip()
     item_id = int(payload["inventory_id"])
     quantity = float(payload["quantity"])
@@ -132,6 +132,7 @@ def _execute_log_sale(
     current_qty = float(inv_row["quantity"])
     item_name = str(inv_row["name"])
     unit = str(inv_row["unit"])
+    unit_cost = round(float(inv_row["unit_cost"]), 2)
     unit_price = float(payload.get("unit_price", inv_row["selling_price"]))
 
     if payload.get("unit", unit) != unit or payload.get("item_name", item_name) != item_name:
@@ -151,6 +152,7 @@ def _execute_log_sale(
 
     new_qty = round(current_qty - quantity, 2)
     total_amount = line_total(quantity, unit_price)
+    cogs = line_total(quantity, unit_cost)
 
     if payment_status == "paid":
         paid_amount = total_amount
@@ -171,6 +173,13 @@ def _execute_log_sale(
         (new_qty, now_iso, item_id),
     )
 
+    existed_before = (
+        conn.execute(
+            "SELECT id FROM customers WHERE LOWER(name) = LOWER(?)",
+            (customer_name,),
+        ).fetchone()
+        is not None
+    )
     customer_row = _find_or_create_customer(conn, customer_name, now_iso)
     customer_id = int(customer_row["id"])
     resolved_customer_name = str(customer_row["name"])
@@ -196,6 +205,7 @@ def _execute_log_sale(
                 "name": item_name,
                 "quantity": quantity,
                 "unit_price": unit_price,
+                "unit_cost": unit_cost,
                 "total": total_amount,
             }
         ]
@@ -205,11 +215,11 @@ def _execute_log_sale(
         INSERT INTO transactions (
             type, vendor_or_customer, customer_id, payment_status,
             paid_amount, udharo_amount, items_json, subtotal, tax,
-            total_amount, bill_number, bill_date, bill_image_path,
+            total_amount, cost_of_goods_sold, bill_number, bill_date, bill_image_path,
             audit_status, audit_notes, created_at
         ) VALUES (
-            'sale', ?, ?, ?, ?, ?, ?, ?, 0.0, ?, NULL, ?, NULL,
-            'verified', 'Confirmed via AASTRA 1-click confirmation gate.', ?
+            'sale', ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, NULL, ?, NULL,
+            'verified', 'Confirmed via AASTRA Smart Hybrid.', ?
         )
         """,
         (
@@ -221,14 +231,16 @@ def _execute_log_sale(
             items_json,
             total_amount,
             total_amount,
+            cogs,
             business_date(),
             now_iso,
         ),
     )
     assert tx_cursor.lastrowid is not None
+    tx_id = int(tx_cursor.lastrowid)
 
     note = str(payload.get("notes", "")).strip() or f"Sale of {format_qty(quantity)} {unit} of {item_name}."
-    conn.execute(
+    ledger_cursor = conn.execute(
         """
         INSERT INTO customer_ledger (
             customer_id, transaction_id, entry_type, items_json,
@@ -238,7 +250,7 @@ def _execute_log_sale(
         """,
         (
             customer_id,
-            int(tx_cursor.lastrowid),
+            tx_id,
             ledger_entry_type,
             items_json,
             total_amount,
@@ -249,31 +261,47 @@ def _execute_log_sale(
             now_iso,
         ),
     )
+    ledger_id = int(ledger_cursor.lastrowid) if ledger_cursor.lastrowid is not None else None
+    undo_meta = {
+        "kind": "log_sale",
+        "transaction_id": tx_id,
+        "ledger_id": ledger_id,
+        "inventory_id": item_id,
+        "stock_delta": -quantity,
+        "customer_id": customer_id,
+        "customer_created": not existed_before,
+        "total_amount": total_amount,
+        "paid_amount": paid_amount,
+        "udharo_amount": udharo_amount,
+        "item_name": item_name,
+    }
 
     if payment_status == "udharo":
-        return (
+        spoken = (
             f"Confirmed. Recorded {format_qty(quantity)} {unit} of {item_name} for "
             f"{resolved_customer_name} on credit for {format_npr_spoken(total_amount)}. "
             f"{format_qty(new_qty)} {unit} remain in stock and {resolved_customer_name}'s "
             f"balance due is now {format_npr_spoken(new_udharo_balance)}."
         )
-    if payment_status == "partial":
-        return (
+    elif payment_status == "partial":
+        spoken = (
             f"Confirmed. Recorded {format_qty(quantity)} {unit} of {item_name} for "
             f"{resolved_customer_name} totaling {format_npr_spoken(total_amount)}, with "
             f"{format_npr_spoken(paid_amount)} paid and {format_npr_spoken(udharo_amount)} "
             f"recorded as balance due."
         )
-    return (
-        f"Confirmed. Recorded paid cash sale of {format_qty(quantity)} {unit} of {item_name} "
-        f"to {resolved_customer_name} for {format_npr_spoken(total_amount)}. "
-        f"{format_qty(new_qty)} {unit} remain in stock."
-    )
+    else:
+        spoken = (
+            f"Confirmed. Recorded paid cash sale of {format_qty(quantity)} {unit} of {item_name} "
+            f"to {resolved_customer_name} for {format_npr_spoken(total_amount)}. "
+            f"{format_qty(new_qty)} {unit} remain in stock."
+        )
+    return spoken, undo_meta
 
 
 def _execute_record_payment(
     conn: sqlite3.Connection, payload: dict[str, Any], now_iso: str
-) -> str:
+) -> tuple[str, dict[str, Any]]:
     customer_id = int(payload["customer_id"])
     amount = round(float(payload["amount"]), 2)
     customer_name, new_balance = apply_customer_payment_in_tx(
@@ -283,15 +311,40 @@ def _execute_record_payment(
         notes=str(payload.get("notes", "")),
         now_iso=now_iso,
     )
+    tx_row = conn.execute(
+        """
+        SELECT id FROM transactions
+        WHERE type = 'customer_payment' AND customer_id = ?
+        ORDER BY id DESC LIMIT 1
+        """,
+        (customer_id,),
+    ).fetchone()
+    ledger_row = conn.execute(
+        """
+        SELECT id FROM customer_ledger
+        WHERE entry_type = 'payment' AND customer_id = ?
+        ORDER BY id DESC LIMIT 1
+        """,
+        (customer_id,),
+    ).fetchone()
+    undo_meta = {
+        "kind": "record_payment",
+        "customer_id": customer_id,
+        "customer_name": customer_name,
+        "amount": amount,
+        "transaction_id": int(tx_row["id"]) if tx_row else None,
+        "ledger_id": int(ledger_row["id"]) if ledger_row else None,
+    }
     return (
         f"Confirmed. Recorded a payment of {format_npr_spoken(amount)} from {customer_name}. "
-        f"Their remaining balance due is now {format_npr_spoken(new_balance)}."
+        f"Their remaining balance due is now {format_npr_spoken(new_balance)}.",
+        undo_meta,
     )
 
 
 def _execute_update_stock(
     conn: sqlite3.Connection, payload: dict[str, Any], now_iso: str
-) -> str:
+) -> tuple[str, dict[str, Any]]:
     if payload.get("create_new"):
         sku = str(payload.get("sku") or "").strip()
         name = " ".join(str(payload.get("name") or "").split())
@@ -316,7 +369,7 @@ def _execute_update_stock(
             selling_price=selling_price,
             reorder_threshold=reorder_threshold,
         )
-        insert_inventory_item_in_tx(
+        new_row = insert_inventory_item_in_tx(
             conn,
             name=name,
             raw_sku=sku,
@@ -330,8 +383,10 @@ def _execute_update_stock(
             supplier_contact=supplier_contact,
             now_iso=now_iso,
         )
+        new_item_id = int(new_row["id"])
         return (
-            f"Confirmed. Added new inventory item {name} with {format_qty(qty)} {unit} to stock."
+            f"Confirmed. Added new inventory item {name} with {format_qty(qty)} {unit} to stock.",
+            {"kind": "update_stock", "create_new": True, "inventory_id": new_item_id, "item_name": name},
         )
 
     item_id = int(payload["inventory_id"])
@@ -361,9 +416,18 @@ def _execute_update_stock(
         "UPDATE inventory SET quantity = ?, updated_at = ? WHERE id = ?",
         (new_qty, now_iso, item_id),
     )
+    delta = round(new_qty - current_qty, 2)
     return (
         f"Confirmed. Updated {item_name} stock from {format_qty(current_qty)} to "
-        f"{format_qty(new_qty)} {unit}."
+        f"{format_qty(new_qty)} {unit}.",
+        {
+            "kind": "update_stock",
+            "create_new": False,
+            "inventory_id": item_id,
+            "item_name": item_name,
+            "stock_delta": delta,
+            "quantity_before": current_qty,
+        },
     )
 
 
@@ -610,12 +674,13 @@ def confirm_pending_action(db_path: Path, action_id: int) -> ActionResolutionRes
             existing = conn.execute("SELECT quantity FROM inventory WHERE id=?", (payload["inventory_id"],)).fetchone()
             if existing and preview.get("quantity_before") != existing["quantity"]:
                 raise HTTPException(status_code=409, detail="Stock changed. Review it and repeat the request.")
+        undo_meta: dict[str, Any] = {}
         if action_type == "log_sale":
-            spoken = _execute_log_sale(conn, payload, now_iso)
+            spoken, undo_meta = _execute_log_sale(conn, payload, now_iso)
         elif action_type == "record_payment":
-            spoken = _execute_record_payment(conn, payload, now_iso)
+            spoken, undo_meta = _execute_record_payment(conn, payload, now_iso)
         elif action_type == "update_stock":
-            spoken = _execute_update_stock(conn, payload, now_iso)
+            spoken, undo_meta = _execute_update_stock(conn, payload, now_iso)
         elif action_type == "send_message":
             spoken = _execute_send_message(conn, payload)
         elif action_type == "record_bill":
@@ -627,8 +692,8 @@ def confirm_pending_action(db_path: Path, action_id: int) -> ActionResolutionRes
             )
 
         conn.execute(
-            "UPDATE pending_actions SET status = 'confirmed', resolved_at = ? WHERE id = ?",
-            (now_iso, action_id),
+            "UPDATE pending_actions SET status = 'confirmed', undo_meta_json = ?, resolved_at = ? WHERE id = ?",
+            (json.dumps(undo_meta), now_iso, action_id),
         )
         sync_operational_alerts(conn)
 
@@ -697,4 +762,184 @@ def cancel_pending_action(db_path: Path, action_id: int) -> ActionResolutionResp
         dashboard_state=None,
         hud_state="idle",
         tts_text="Action cancelled. No changes were made to your factory records.",
+    )
+
+
+def _build_dashboard_snapshot(db_path: Path) -> DashboardStateSnapshot:
+    inv_space = get_inventory_space(db_path)
+    cust_space = get_customers_space(db_path)
+    alerts_resp = get_active_alerts(db_path)
+    return DashboardStateSnapshot(
+        inventory_summary=inv_space.summary,
+        customers_summary=cust_space.summary,
+        alerts_summary=alerts_resp.summary,
+        active_alerts=alerts_resp.alerts,
+    )
+
+
+def undo_confirmed_action(db_path: Path, action_id: int) -> ActionResolutionResponse:
+    """Atomically reverse a previously confirmed action (sale, payment, or stock update)."""
+    now_iso = _utc_now_iso()
+    with db_session(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM pending_actions WHERE id = ?",
+            (action_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Action {action_id} was not found.",
+            )
+
+        status = str(row["status"])
+        if status == "undone":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Action {action_id} has already been undone.",
+            )
+        if status != "confirmed":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Only confirmed actions can be undone (current status: {status}).",
+            )
+
+        action_type = str(row["action_type"])
+        raw_meta = str(row["undo_meta_json"] or "{}") if "undo_meta_json" in row.keys() else "{}"
+        try:
+            meta = json.loads(raw_meta)
+        except json.JSONDecodeError:
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+
+        if action_type == "log_sale":
+            tx_id = meta.get("transaction_id")
+            inv_id = meta.get("inventory_id")
+            stock_delta = float(meta.get("stock_delta", 0.0))
+            customer_id = meta.get("customer_id")
+            udharo_amount = round(float(meta.get("udharo_amount", 0.0)), 2)
+            total_amount = round(float(meta.get("total_amount", 0.0)), 2)
+            paid_amount = round(float(meta.get("paid_amount", 0.0)), 2)
+            item_name = str(meta.get("item_name") or "item")
+
+            if inv_id is not None and stock_delta != 0:
+                conn.execute(
+                    "UPDATE inventory SET quantity = round(quantity - ?, 2), updated_at = ? WHERE id = ?",
+                    (stock_delta, now_iso, int(inv_id)),
+                )
+
+            if tx_id is not None:
+                conn.execute("DELETE FROM customer_ledger WHERE transaction_id = ?", (int(tx_id),))
+                if customer_id is not None and udharo_amount != 0:
+                    conn.execute(
+                        "UPDATE customer_ledger SET balance_after = round(balance_after - ?, 2) "
+                        "WHERE customer_id = ? AND transaction_id > ?",
+                        (udharo_amount, int(customer_id), int(tx_id)),
+                    )
+                conn.execute("DELETE FROM transactions WHERE id = ?", (int(tx_id),))
+
+            if customer_id is not None:
+                c_row = conn.execute(
+                    "SELECT * FROM customers WHERE id = ?", (int(customer_id),)
+                ).fetchone()
+                if c_row is not None:
+                    new_udharo = max(0.0, round(float(c_row["udharo_balance"]) - udharo_amount, 2))
+                    new_purchases = max(0.0, round(float(c_row["total_purchases"]) - total_amount, 2))
+                    new_paid = max(0.0, round(float(c_row["total_paid"]) - paid_amount, 2))
+                    conn.execute(
+                        """
+                        UPDATE customers
+                        SET udharo_balance = ?, total_purchases = ?, total_paid = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_udharo, new_purchases, new_paid, now_iso, int(customer_id)),
+                    )
+            spoken = f"Undone. Reversed sale of {item_name} and restored stock and ledger totals."
+
+        elif action_type == "record_payment":
+            customer_id = meta.get("customer_id")
+            amount = round(float(meta.get("amount", 0.0)), 2)
+            tx_id = meta.get("transaction_id")
+            ledger_id = meta.get("ledger_id")
+            customer_name = str(meta.get("customer_name") or "customer")
+
+            if tx_id is not None:
+                conn.execute("DELETE FROM customer_ledger WHERE transaction_id = ?", (int(tx_id),))
+                if customer_id is not None:
+                    conn.execute(
+                        "UPDATE customer_ledger SET balance_after = round(balance_after + ?, 2) "
+                        "WHERE customer_id = ? AND transaction_id > ?",
+                        (amount, int(customer_id), int(tx_id)),
+                    )
+                conn.execute("DELETE FROM transactions WHERE id = ?", (int(tx_id),))
+            elif ledger_id is not None:
+                conn.execute("DELETE FROM customer_ledger WHERE id = ?", (int(ledger_id),))
+
+            if customer_id is not None:
+                c_row = conn.execute(
+                    "SELECT * FROM customers WHERE id = ?", (int(customer_id),)
+                ).fetchone()
+                if c_row is not None:
+                    new_udharo = round(float(c_row["udharo_balance"]) + amount, 2)
+                    new_paid = max(0.0, round(float(c_row["total_paid"]) - amount, 2))
+                    conn.execute(
+                        """
+                        UPDATE customers
+                        SET udharo_balance = ?, total_paid = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_udharo, new_paid, now_iso, int(customer_id)),
+                    )
+            spoken = f"Undone. Reversed payment of {format_npr_spoken(amount)} from {customer_name}."
+
+        elif action_type == "update_stock":
+            inv_id = meta.get("inventory_id")
+            item_name = str(meta.get("item_name") or "item")
+            if meta.get("create_new") and inv_id is not None:
+                conn.execute("DELETE FROM inventory WHERE id = ?", (int(inv_id),))
+                spoken = f"Undone. Removed newly added inventory item {item_name}."
+            elif inv_id is not None:
+                stock_delta = float(meta.get("stock_delta", 0.0))
+                if stock_delta != 0:
+                    updated = conn.execute(
+                        "UPDATE inventory SET quantity = round(quantity - ?, 2), updated_at = ? "
+                        "WHERE id = ? AND quantity - ? >= 0",
+                        (stock_delta, now_iso, int(inv_id), stock_delta),
+                    )
+                    if not updated.rowcount:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"Cannot undo stock change for {item_name}: stock would become negative.",
+                        )
+                spoken = f"Undone. Restored previous stock level for {item_name}."
+            else:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This stock action cannot be undone automatically.",
+                )
+        else:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Undo is not supported for action type '{action_type}'.",
+            )
+
+        conn.execute(
+            "UPDATE pending_actions SET status = 'undone', resolved_at = ? WHERE id = ?",
+            (now_iso, action_id),
+        )
+        sync_operational_alerts(conn)
+        updated_row = conn.execute(
+            "SELECT * FROM pending_actions WHERE id = ?",
+            (action_id,),
+        ).fetchone()
+        assert updated_row is not None
+        action_model = _row_to_pending_action(updated_row)
+
+    return ActionResolutionResponse(
+        status="undone",
+        action=action_model,
+        dashboard_state=_build_dashboard_snapshot(db_path),
+        hud_state="idle",
+        tts_text=sanitize_tts(spoken),
     )

@@ -34,6 +34,7 @@ import {
   apiAastraChat,
   apiAastraConfirmAction,
   apiAastraDemoReset,
+  apiAastraUndoAction,
   apiAastraUploadBill,
   apiAddInventoryItem,
   apiAddLedgerEntry,
@@ -193,7 +194,13 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
   const [aastraThinking, setAastraThinking] = useState(false);
   const [railError, setRailError] = useState<string | null>(null);
   const [railMessages, setRailMessages] = useState<
-    Array<{ id: string; role: 'user' | 'assistant' | 'error'; text: string }>
+    Array<{
+      id: string;
+      role: 'user' | 'assistant' | 'error';
+      text: string;
+      undoActionId?: number;
+      undone?: boolean;
+    }>
   >([]);
   const [commandInput, setCommandInput] = useState('');
   const [scopedParty, setScopedParty] = useState<PartyContact | null>(null);
@@ -204,12 +211,20 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
   const [commandResult, setCommandResult] = useState<CommandResult | null>(null);
   const recognitionRef = useRef<SpeechRecInstance | null>(null);
 
-  const appendRailMessage = useCallback((role: 'user' | 'assistant' | 'error', text: string) => {
-    setRailMessages((prev) => [
-      ...prev.slice(-11),
-      { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, role, text },
-    ]);
-  }, []);
+  const appendRailMessage = useCallback(
+    (role: 'user' | 'assistant' | 'error', text: string, undoActionId?: number) => {
+      setRailMessages((prev) => [
+        ...prev.slice(-11),
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          role,
+          text,
+          ...(typeof undoActionId === 'number' ? { undoActionId, undone: false } : {}),
+        },
+      ]);
+    },
+    []
+  );
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -345,7 +360,15 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
       setBusy(true);
       try {
         const cleanMessage = trimmed.replace(/^aastra[\s,:-]+/i, '').trim() || trimmed;
-        const chatRes = await apiAastraChat(cleanMessage, 'web-workspace');
+        const scopedCustomerId =
+          scopedParty && scopedParty.id.startsWith('aastra-cust-')
+            ? Number.parseInt(scopedParty.id.slice('aastra-cust-'.length), 10)
+            : null;
+        const chatRes = await apiAastraChat(
+          cleanMessage,
+          'web-workspace',
+          scopedCustomerId !== null && Number.isFinite(scopedCustomerId) ? scopedCustomerId : null
+        );
         setAastraPending(chatRes.pending_action);
         setCommandResult({
           intent: 'unknown',
@@ -357,9 +380,15 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
           wakeWordDetected: /^aastra\b/i.test(trimmed),
           dataHighlight: null,
         });
-        appendRailMessage('assistant', chatRes.reply);
+        appendRailMessage(
+          'assistant',
+          chatRes.reply,
+          chatRes.auto_executed && typeof chatRes.undo_action_id === 'number'
+            ? chatRes.undo_action_id
+            : undefined
+        );
         speakText(chatRes.tts_text);
-        if (!aastraState?.connected) {
+        if (chatRes.auto_executed || !aastraState?.connected) {
           await loadAll(true);
         }
         return;
@@ -373,8 +402,34 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
         setBusy(false);
       }
     },
-    [aastraState, appendRailMessage, busy, aastraPending, loadAll]
+    [aastraState, appendRailMessage, busy, aastraPending, loadAll, scopedParty]
   );
+
+  const handleUndoAastraAction = async (msgId: string, actionId: number) => {
+    if (busy) return;
+    setBusy(true);
+    setAastraThinking(true);
+    setError(null);
+    setRailError(null);
+    try {
+      const res = await apiAastraUndoAction(actionId);
+      setRailMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, undone: true } : m))
+      );
+      appendRailMessage('assistant', res.tts_text);
+      speakText(res.tts_text);
+      showNotice(res.tts_text);
+      await loadAll(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not undo action.';
+      setError(msg);
+      setRailError(msg);
+      appendRailMessage('error', msg);
+    } finally {
+      setAastraThinking(false);
+      setBusy(false);
+    }
+  };
 
   const handleConfirmAastraPending = async () => {
     if (!aastraPending) return;
@@ -1107,15 +1162,6 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
               </div>
             </div>
             <div className="flex items-center gap-2.5">
-              <span className="font-mono tabular-nums text-[22px] font-medium text-[#101b22]">
-                {formatCurrency(totals.netPurchases)}
-              </span>
-              <div className="leading-tight">
-                <MiniSparkBars color="#5c7e98" values={week.map(day => day.netPurchases)} />
-                <p className="text-[11px] text-[#60717d]">Net Purchases</p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2.5">
               <span
                 className={`font-mono tabular-nums text-[22px] font-medium ${
                   totals.netCashFlow >= 0 ? 'text-[#1c5e3a]' : 'text-[#9a4a12]'
@@ -1126,6 +1172,19 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
               <div className="leading-tight">
                 <MiniSparkBars color="#101b22" values={week.map(day => day.netCashFlow)} />
                 <p className="text-[11px] text-[#60717d]">Net Cash Flow</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <span
+                className={`font-mono tabular-nums text-[22px] font-medium ${
+                  totals.estimatedProfit >= 0 ? 'text-[#1c5e3a]' : 'text-[#9a4a12]'
+                }`}
+              >
+                {formatCurrency(totals.estimatedProfit)}
+              </span>
+              <div className="leading-tight">
+                <MiniSparkBars color="#a5cc18" values={week.map(day => day.estimatedProfit)} />
+                <p className="text-[11px] text-[#60717d]">Est. Profit</p>
               </div>
             </div>
           </div>
@@ -1298,9 +1357,15 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                     </strong>
                   </span>
                   <span>
-                    Revenue less purchases and expenses:{' '}
+                    Estimated Profit:{' '}
                     <strong className="font-mono text-[#1c5e3a]">
                       Rs. {aastraState.loanReadiness.net_profit.toLocaleString('en-IN')}
+                    </strong>
+                  </span>
+                  <span>
+                    Receivables:{' '}
+                    <strong className="font-mono text-[#9a4a12]">
+                      Rs. {aastraState.loanReadiness.total_udharo_receivable.toLocaleString('en-IN')}
                     </strong>
                   </span>
                   <span>
@@ -2379,6 +2444,25 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                         {msg.role === 'user' ? 'You' : msg.role === 'error' ? 'Notice' : 'AASTRA'}
                       </span>
                       {msg.text}
+                      {msg.role === 'assistant' && typeof msg.undoActionId === 'number' && (
+                        <div className="mt-2 flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] text-white/60">
+                            {msg.undone ? 'Reverted' : 'Auto-saved live'}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busy || msg.undone}
+                            onClick={() => void handleUndoAastraAction(msg.id, msg.undoActionId!)}
+                            className={`px-2.5 py-1 squircle-sm text-[11.5px] font-semibold transition cursor-pointer ${
+                              msg.undone
+                                ? 'bg-white/10 text-white/40 cursor-not-allowed'
+                                : 'bg-[#cdfa2e] text-[#090d10] hover:bg-[#d8ff4a]'
+                            }`}
+                          >
+                            {msg.undone ? 'Undone' : 'Undo'}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ))}
 

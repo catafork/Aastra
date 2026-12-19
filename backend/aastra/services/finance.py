@@ -68,8 +68,9 @@ def create_manual_transaction(
         udharo_amount = round(amount - paid_amount, 2)
 
     items_json = json.dumps(
-        [{"name": description, "quantity": 1.0, "unit_price": amount, "total": amount}]
+        [{"name": description, "quantity": 1.0, "unit_price": amount, "unit_cost": 0.0, "total": amount}]
     )
+    cost_of_goods_sold = 0.0
 
     with db_session(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -87,8 +88,12 @@ def create_manual_transaction(
                 raise HTTPException(status_code=409, detail="Not enough stock for this transaction.")
             conn.execute("UPDATE inventory SET quantity=round(quantity+?,2), updated_at=? WHERE id=?",
                          (delta, now_iso, item["id"]))
+            item_unit_cost = round(float(item["unit_cost"]), 2)
+            if label in ("Sale", "Sales Return"):
+                cost_of_goods_sold = round(item_unit_cost * qty, 2)
             items_json = json.dumps([{"inventory_id": item["id"], "name": item["name"], "unit": item["unit"],
                                       "quantity": qty, "unit_price": round(amount/qty, 2),
+                                      "unit_cost": item_unit_cost,
                                       "total": amount, "stock_delta": delta}])
         customer_id: int | None = None
         if req.type == "sale" and vendor_or_customer.lower() not in (
@@ -123,10 +128,10 @@ def create_manual_transaction(
             INSERT INTO transactions (
                 type, vendor_or_customer, customer_id, payment_status,
                 paid_amount, udharo_amount, items_json, subtotal, tax,
-                total_amount, bill_number, bill_date, bill_image_path,
+                total_amount, cost_of_goods_sold, bill_number, bill_date, bill_image_path,
                 audit_status, audit_notes, created_at
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, NULL, ?, NULL, 'verified', ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, NULL, ?, NULL, 'verified', ?, ?
             )
             """,
             (
@@ -139,6 +144,7 @@ def create_manual_transaction(
                 items_json,
                 amount,
                 amount,
+                cost_of_goods_sold,
                 bill_date,
                 audit_notes,
                 now_iso,
@@ -206,6 +212,7 @@ def create_manual_transaction(
         subtotal=round(float(row["subtotal"]), 2),
         tax=round(float(row["tax"]), 2),
         total_amount=round(float(row["total_amount"]), 2),
+        cost_of_goods_sold=round(float(row["cost_of_goods_sold"] or 0.0), 2),
         bill_number=str(row["bill_number"]) if row["bill_number"] is not None else None,
         bill_date=str(row["bill_date"]) if row["bill_date"] is not None else None,
         audit_status=cast(AuditStatus, str(row["audit_status"])),
@@ -320,6 +327,7 @@ def _parse_line_items(raw_json: str) -> list[LineItem]:
         try:
             quantity = round(float(entry.get("quantity", 0.0)), 2)
             unit_price = round(float(entry.get("unit_price", 0.0)), 2)
+            unit_cost = round(float(entry.get("unit_cost", 0.0)), 2)
             total = round(float(entry.get("total", 0.0)), 2)
         except (TypeError, ValueError):
             continue
@@ -329,31 +337,115 @@ def _parse_line_items(raw_json: str) -> list[LineItem]:
                 name=name,
                 quantity=quantity,
                 unit_price=unit_price,
+                unit_cost=unit_cost,
                 total=total,
             )
         )
     return items
 
 
-def compute_pnl_totals(rows: Sequence[sqlite3.Row]) -> tuple[float, float, float]:
-    """Compute (total_revenue, total_expenses, net_profit) in NPR from transaction rows."""
-    total_revenue = 0.0
-    total_expenses = 0.0
+def _to_paisa(amount: float) -> int:
+    return int(round(float(amount or 0.0) * 100))
+
+
+def _row_cogs_paisa(row: sqlite3.Row) -> int:
+    """Read stored COGS on a transaction row, falling back to items_json unit_cost * qty."""
+    keys = row.keys()
+    stored = float(row["cost_of_goods_sold"] or 0.0) if "cost_of_goods_sold" in keys else 0.0
+    if stored > 0:
+        return _to_paisa(stored)
+    if "items_json" not in keys:
+        return 0
+    try:
+        items = json.loads(str(row["items_json"] or "[]"))
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(items, list):
+        return 0
+    total_paisa = 0
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            qty = float(entry.get("quantity", 0.0))
+            uc = float(entry.get("unit_cost", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if uc > 0 and qty > 0:
+            total_paisa += _to_paisa(qty * uc)
+    return total_paisa
+
+
+def compute_financial_kpis(rows: Sequence[sqlite3.Row]) -> dict[str, float]:
+    """Compute exact integer-paisa shop-owner accounting KPIs from transaction rows."""
+    sales_p = 0
+    sales_returns_p = 0
+    purchases_p = 0
+    purchase_returns_p = 0
+    operating_expenses_p = 0
+    other_income_p = 0
+    cogs_p = 0
+    cash_in_p = 0
+    cash_out_p = 0
+
     for row in rows:
-        amount = float(row["total_amount"])
-        notes = str(row["audit_notes"])
+        keys = row.keys()
+        tx_type = str(row["type"])
+        notes = str(row["audit_notes"] or "")
+        total_p = _to_paisa(float(row["total_amount"] or 0.0))
+        paid_p = _to_paisa(float(row["paid_amount"])) if "paid_amount" in keys else total_p
+
         if notes.startswith("[Sales Return]"):
-            total_revenue -= amount
+            sales_returns_p += total_p
+            cogs_p -= _row_cogs_paisa(row)
+            cash_out_p += paid_p
         elif notes.startswith("[Purchase Return]"):
-            total_expenses -= amount
-        elif row["type"] == "sale" or notes.startswith("[Other Income]"):
-            total_revenue += amount
-        elif row["type"] in ("purchase", "expense"):
-            total_expenses += amount
-    total_revenue = round(total_revenue, 2)
-    total_expenses = round(total_expenses, 2)
-    net_profit = round(total_revenue - total_expenses, 2)
-    return (total_revenue, total_expenses, net_profit)
+            purchase_returns_p += total_p
+            cash_in_p += paid_p
+        elif notes.startswith("[Other Income]"):
+            other_income_p += total_p
+            cash_in_p += paid_p
+        elif tx_type == "sale":
+            sales_p += total_p
+            cogs_p += _row_cogs_paisa(row)
+            cash_in_p += paid_p
+        elif tx_type == "customer_payment":
+            cash_in_p += paid_p
+        elif tx_type == "purchase":
+            purchases_p += total_p
+            cash_out_p += paid_p
+        elif tx_type == "expense":
+            operating_expenses_p += total_p
+            cash_out_p += paid_p
+
+    net_sales_p = sales_p - sales_returns_p
+    net_purchases_p = purchases_p - purchase_returns_p
+    net_cash_flow_p = cash_in_p - cash_out_p
+    estimated_profit_p = net_sales_p - cogs_p - operating_expenses_p
+    total_revenue_p = net_sales_p + other_income_p
+    total_expenses_p = net_purchases_p + operating_expenses_p
+
+    return {
+        "net_sales_npr": round(net_sales_p / 100.0, 2),
+        "purchases_npr": round(net_purchases_p / 100.0, 2),
+        "operating_expenses_npr": round(operating_expenses_p / 100.0, 2),
+        "other_income_npr": round(other_income_p / 100.0, 2),
+        "cost_of_goods_sold_npr": round(cogs_p / 100.0, 2),
+        "net_cash_flow_npr": round(net_cash_flow_p / 100.0, 2),
+        "estimated_profit_npr": round(estimated_profit_p / 100.0, 2),
+        "total_revenue_npr": round(total_revenue_p / 100.0, 2),
+        "total_expenses_npr": round(total_expenses_p / 100.0, 2),
+    }
+
+
+def compute_pnl_totals(rows: Sequence[sqlite3.Row]) -> tuple[float, float, float]:
+    """Compute (total_revenue, total_expenses, estimated_profit) in NPR from transaction rows."""
+    kpis = compute_financial_kpis(rows)
+    return (
+        kpis["total_revenue_npr"],
+        kpis["total_expenses_npr"],
+        kpis["estimated_profit_npr"],
+    )
 
 
 def get_transactions_space(
@@ -369,14 +461,25 @@ def get_transactions_space(
             SELECT
                 id, type, vendor_or_customer, customer_id, payment_status,
                 paid_amount, udharo_amount, items_json, subtotal, tax,
-                total_amount, bill_number, bill_date, audit_status,
+                total_amount, cost_of_goods_sold, bill_number, bill_date, audit_status,
                 audit_notes, created_at
             FROM transactions
             ORDER BY created_at DESC, id DESC
             """
         ).fetchall()
+        inv_row = conn.execute(
+            "SELECT COALESCE(SUM(quantity * unit_cost), 0.0) AS asset_value FROM inventory"
+        ).fetchone()
+        cust_row = conn.execute(
+            "SELECT COALESCE(SUM(udharo_balance), 0.0) AS receivables FROM customers"
+        ).fetchone()
 
-    total_revenue, total_expenses, net_profit = compute_pnl_totals(all_rows)
+    kpis = compute_financial_kpis(all_rows)
+    total_revenue = kpis["total_revenue_npr"]
+    total_expenses = kpis["total_expenses_npr"]
+    net_profit = kpis["estimated_profit_npr"]
+    inventory_asset_value = round(float(inv_row["asset_value"]) if inv_row else 0.0, 2)
+    receivables = round(float(cust_row["receivables"]) if cust_row else 0.0, 2)
     verified_count = sum(1 for r in all_rows if str(r["audit_status"]) == "verified")
     corrected_count = sum(1 for r in all_rows if str(r["audit_status"]) == "corrected")
     flagged_count = sum(1 for r in all_rows if str(r["audit_status"]) == "flagged")
@@ -401,6 +504,7 @@ def get_transactions_space(
             subtotal=round(float(row["subtotal"]), 2),
             tax=round(float(row["tax"]), 2),
             total_amount=round(float(row["total_amount"]), 2),
+            cost_of_goods_sold=round(float(row["cost_of_goods_sold"] or 0.0), 2),
             bill_number=str(row["bill_number"]) if row["bill_number"] is not None else None,
             bill_date=str(row["bill_date"]) if row["bill_date"] is not None else None,
             audit_status=cast(AuditStatus, str(row["audit_status"])),
@@ -418,6 +522,13 @@ def get_transactions_space(
         total_revenue_npr=total_revenue,
         total_expenses_npr=total_expenses,
         net_profit_npr=net_profit,
+        net_sales_npr=kpis["net_sales_npr"],
+        net_cash_flow_npr=kpis["net_cash_flow_npr"],
+        estimated_profit_npr=kpis["estimated_profit_npr"],
+        cost_of_goods_sold_npr=kpis["cost_of_goods_sold_npr"],
+        operating_expenses_npr=kpis["operating_expenses_npr"],
+        inventory_asset_value_npr=inventory_asset_value,
+        receivables_npr=receivables,
     )
 
     hud_state: HudState = "alert" if flagged_count > 0 else "idle"
@@ -681,7 +792,8 @@ def get_loan_readiness_report(db_path: Path) -> LoanReadinessResponse:
     with db_session(db_path) as conn:
         tx_rows = conn.execute(
             """
-            SELECT type, total_amount, audit_notes, audit_status, bill_number, vendor_or_customer
+            SELECT type, total_amount, paid_amount, cost_of_goods_sold, items_json,
+                   audit_notes, audit_status, bill_number, vendor_or_customer
             FROM transactions
             """
         ).fetchall()
@@ -707,8 +819,15 @@ def get_loan_readiness_report(db_path: Path) -> LoanReadinessResponse:
             """
         ).fetchone()
 
-    total_revenue, total_expenses, net_profit = compute_pnl_totals(tx_rows)
-    profit_margin = round((net_profit / total_revenue) * 100.0, 2) if total_revenue > 0 else 0.0
+    kpis = compute_financial_kpis(tx_rows)
+    total_revenue = kpis["total_revenue_npr"]
+    total_expenses = kpis["total_expenses_npr"]
+    net_profit = kpis["estimated_profit_npr"]
+    profit_margin = (
+        round((net_profit / kpis["net_sales_npr"]) * 100.0, 2)
+        if kpis["net_sales_npr"] > 0
+        else 0.0
+    )
 
     inventory_asset_value = round(float(inv_row["asset_value"]) if inv_row else 0.0, 2)
     total_udharo_receivable = round(float(cust_row["total_udharo"]) if cust_row else 0.0, 2)
@@ -795,6 +914,11 @@ def get_loan_readiness_report(db_path: Path) -> LoanReadinessResponse:
         total_expenses=total_expenses,
         net_profit=net_profit,
         profit_margin=profit_margin,
+        net_sales=kpis["net_sales_npr"],
+        net_cash_flow=kpis["net_cash_flow_npr"],
+        estimated_profit=kpis["estimated_profit_npr"],
+        cost_of_goods_sold=kpis["cost_of_goods_sold_npr"],
+        operating_expenses=kpis["operating_expenses_npr"],
         inventory_asset_value=inventory_asset_value,
         total_udharo_receivable=total_udharo_receivable,
         total_transactions=total_transactions,

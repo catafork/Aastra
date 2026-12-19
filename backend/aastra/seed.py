@@ -194,6 +194,7 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
                         "unit": "packet",
                         "quantity": 20,
                         "unit_price": 25.0,
+                        "unit_cost": 18.0,
                         "total": 500.0,
                     },
                     {
@@ -201,6 +202,7 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
                         "unit": "Gallon",
                         "quantity": 4,
                         "unit_price": 350.0,
+                        "unit_cost": 280.0,
                         "total": 1400.0,
                     },
                 ]
@@ -208,6 +210,7 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
             "subtotal": 1900.0,
             "tax": 0.0,
             "total_amount": 1900.0,
+            "cost_of_goods_sold": 1480.0,
             "bill_number": "SAL-2026-001",
             "bill_date": "2026-12-10",
             "bill_image_path": None,
@@ -229,6 +232,7 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
                         "unit": "pack",
                         "quantity": 30,
                         "unit_price": 120.0,
+                        "unit_cost": 95.0,
                         "total": 3600.0,
                     }
                 ]
@@ -236,6 +240,7 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
             "subtotal": 3600.0,
             "tax": 0.0,
             "total_amount": 3600.0,
+            "cost_of_goods_sold": 2850.0,
             "bill_number": "SAL-2026-002",
             "bill_date": "2026-12-11",
             "bill_image_path": None,
@@ -257,6 +262,7 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
                         "unit": "liter",
                         "quantity": 5,
                         "unit_price": 290.0,
+                        "unit_cost": 240.0,
                         "total": 1450.0,
                     }
                 ]
@@ -264,6 +270,7 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
             "subtotal": 1450.0,
             "tax": 0.0,
             "total_amount": 1450.0,
+            "cost_of_goods_sold": 1200.0,
             "bill_number": "SAL-2026-003",
             "bill_date": "2026-12-12",
             "bill_image_path": None,
@@ -292,6 +299,7 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
             "subtotal": 1900.0,
             "tax": 0.0,
             "total_amount": 1900.0,
+            "cost_of_goods_sold": 0.0,
             "bill_number": "BILL-HBD-2026-019",
             "bill_date": "2026-12-13",
             "bill_image_path": None,
@@ -319,6 +327,7 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
             "subtotal": 850.0,
             "tax": 0.0,
             "total_amount": 850.0,
+            "cost_of_goods_sold": 0.0,
             "bill_number": "EXP-2026-001",
             "bill_date": "2026-12-14",
             "bill_image_path": None,
@@ -335,12 +344,12 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
             INSERT INTO transactions (
                 type, vendor_or_customer, customer_id, payment_status,
                 paid_amount, udharo_amount, items_json, subtotal, tax,
-                total_amount, bill_number, bill_date, bill_image_path,
+                total_amount, cost_of_goods_sold, bill_number, bill_date, bill_image_path,
                 audit_status, audit_notes, created_at
             ) VALUES (
                 :type, :vendor_or_customer, :customer_id, :payment_status,
                 :paid_amount, :udharo_amount, :items_json, :subtotal, :tax,
-                :total_amount, :bill_number, :bill_date, :bill_image_path,
+                :total_amount, :cost_of_goods_sold, :bill_number, :bill_date, :bill_image_path,
                 :audit_status, :audit_notes, :created_at
             )
             """,

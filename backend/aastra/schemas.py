@@ -275,6 +275,7 @@ class LineItem(BaseModel):
     unit: str = ""
     quantity: float
     unit_price: float
+    unit_cost: float = 0.0
     total: float
 
 
@@ -392,7 +393,7 @@ PendingActionType = Literal[
     "send_message",
     "record_bill",
 ]
-PendingActionStatus = Literal["pending", "confirmed", "cancelled"]
+PendingActionStatus = Literal["pending", "confirmed", "cancelled", "undone"]
 MessageChannel = Literal["whatsapp", "email", "local"]
 MessageStatus = Literal["drafted", "sent", "failed"]
 
@@ -424,6 +425,7 @@ class ChatRequest(BaseModel):
 
     message: str = Field(..., min_length=1)
     session_id: str = "default"
+    customer_id: int | None = None
 
     @field_validator("message")
     @classmethod
@@ -450,11 +452,14 @@ class VoiceRequest(BaseModel):
 
 
 class ChatResponse(SpokenResponse):
-    """AASTRA Brain reply with optional single Pending Action and Customer reminder."""
+    """AASTRA Brain reply with optional single Pending Action, Undo handle, and Customer reminder."""
 
     reply: str
     session_id: str
     pending_action: PendingActionResponse | None = None
+    auto_executed: bool = False
+    undo_action_id: int | None = None
+    dashboard_state: DashboardStateSnapshot | None = None
     customer_reminder: CustomerReminderResponse | None = None
 
 
@@ -468,9 +473,9 @@ class DashboardStateSnapshot(BaseModel):
 
 
 class ActionResolutionResponse(SpokenResponse):
-    """Result of confirming or cancelling a Pending Action."""
+    """Result of confirming, cancelling, or undoing a Pending Action."""
 
-    status: Literal["confirmed", "cancelled"]
+    status: Literal["confirmed", "cancelled", "undone"]
     action: PendingActionResponse
     dashboard_state: DashboardStateSnapshot | None = None
 
@@ -724,6 +729,7 @@ class TransactionItemResponse(BaseModel):
     subtotal: float
     tax: float
     total_amount: float
+    cost_of_goods_sold: float = 0.0
     bill_number: str | None = None
     bill_date: str | None = None
     audit_status: AuditStatus
@@ -741,6 +747,13 @@ class TransactionsSummary(BaseModel):
     total_revenue_npr: float
     total_expenses_npr: float
     net_profit_npr: float
+    net_sales_npr: float = 0.0
+    net_cash_flow_npr: float = 0.0
+    estimated_profit_npr: float = 0.0
+    cost_of_goods_sold_npr: float = 0.0
+    operating_expenses_npr: float = 0.0
+    inventory_asset_value_npr: float = 0.0
+    receivables_npr: float = 0.0
 
 
 class TransactionsSpaceResponse(SpokenResponse):
@@ -782,6 +795,11 @@ class LoanReadinessResponse(SpokenResponse):
     total_expenses: float
     net_profit: float
     profit_margin: float
+    net_sales: float = 0.0
+    net_cash_flow: float = 0.0
+    estimated_profit: float = 0.0
+    cost_of_goods_sold: float = 0.0
+    operating_expenses: float = 0.0
     inventory_asset_value: float
     total_udharo_receivable: float
     total_transactions: int

@@ -47,7 +47,7 @@ def test_read_only_questions_execute_immediately_with_live_sqlite_data(
 
 
 def test_full_ramesh_udharo_lifecycle_end_to_end(client: TestClient) -> None:
-    # 1. Stage credit sale for Ramesh Traders (12 packs of Frooti on Udharo -> 12 * 120 = Rs. 1,440)
+    # 1. Smart Hybrid immediately executes credit sale for Ramesh Traders (12 * 120 = Rs. 1,440)
     stage_resp = client.post(
         "/api/chat",
         json={"message": "Ramesh Traders took 12 packs of Frooti on udharo", "session_id": "demo"},
@@ -55,33 +55,14 @@ def test_full_ramesh_udharo_lifecycle_end_to_end(client: TestClient) -> None:
     assert stage_resp.status_code == 200
     stage_data = stage_resp.json()
     assert_valid_spoken_fields(stage_data)
-    assert stage_data["hud_state"] == "awaiting_confirmation"
-    pending = stage_data["pending_action"]
-    assert pending is not None
-    assert pending["action_type"] == "log_sale"
-    assert pending["status"] == "pending"
+    assert stage_data["hud_state"] == "success"
+    assert stage_data["auto_executed"] is True
+    assert stage_data["undo_action_id"] is not None
+    assert stage_data["pending_action"] is None
     assert "1,440 rupees" in stage_data["tts_text"].lower()
-
-    # Verify zero mutation before confirmation
-    inv_before = client.get("/api/inventory").json()
-    frooti_before = next(
-        item
-        for group in inv_before["categories"]
-        for item in group["items"]
-        if item["name"] == "Frooti Pack"
-    )
-    assert frooti_before["quantity"] == 48.0
-
-    # 2. 1-click confirm (no body required)
-    confirm_resp = client.post(f"/api/actions/{pending['id']}/confirm")
-    assert confirm_resp.status_code == 200
-    confirm_data = confirm_resp.json()
-    assert_valid_spoken_fields(confirm_data)
-    assert confirm_data["status"] == "confirmed"
-    assert confirm_data["hud_state"] == "success"
-    assert confirm_data["dashboard_state"]["inventory_summary"]["total_items"] == 5
+    assert stage_data["dashboard_state"]["inventory_summary"]["total_items"] == 5
     # Total factory udharo increased from 1,450 to 2,890
-    assert confirm_data["dashboard_state"]["customers_summary"]["total_udharo_receivable_npr"] == 2890.0
+    assert stage_data["dashboard_state"]["customers_summary"]["total_udharo_receivable_npr"] == 2890.0
 
     # Verify Frooti stock deducted to 36 and Ramesh Traders Customer Space updated
     inv_after = client.get("/api/inventory").json()
@@ -97,7 +78,7 @@ def test_full_ramesh_udharo_lifecycle_end_to_end(client: TestClient) -> None:
     ramesh = next(c for c in customers if c["name"] == "Ramesh Traders")
     assert ramesh["udharo_balance"] == 1440.0
 
-    # 3. Mentioning Ramesh Traders again triggers automatic unpaid Udharo reminder
+    # 2. Mentioning Ramesh Traders again triggers automatic unpaid Udharo reminder
     mention_resp = client.post(
         "/api/chat",
         json={"message": "Ramesh Traders just walked in, how many Frooti do we have left?"},
@@ -113,24 +94,17 @@ def test_full_ramesh_udharo_lifecycle_end_to_end(client: TestClient) -> None:
     assert "Frooti" in reminder["reminder_text"]
     assert "1,440" in mention_data["reply"] or "1,440" in mention_data["tts_text"]
 
-    # 4. Record partial payment of Rs. 500 from Ramesh Traders
-    pay_stage = client.post(
+    # 3. Record partial payment of Rs. 500 from Ramesh Traders (auto-executed with Undo)
+    pay_resp = client.post(
         "/api/chat",
         json={"message": "Ramesh Traders paid 500 rupees towards his udharo"},
     )
-    assert pay_stage.status_code == 200
-    pay_data = pay_stage.json()
-    assert pay_data["hud_state"] == "awaiting_confirmation"
-    pay_action = pay_data["pending_action"]
-    assert pay_action is not None
-    assert pay_action["action_type"] == "record_payment"
-
-    pay_confirm = client.post(f"/api/actions/{pay_action['id']}/confirm")
-    assert pay_confirm.status_code == 200
-    pay_confirm_data = pay_confirm.json()
-    assert_valid_spoken_fields(pay_confirm_data)
-    assert pay_confirm_data["status"] == "confirmed"
-    assert pay_confirm_data["hud_state"] == "success"
+    assert pay_resp.status_code == 200
+    pay_data = pay_resp.json()
+    assert_valid_spoken_fields(pay_data)
+    assert pay_data["hud_state"] == "success"
+    assert pay_data["auto_executed"] is True
+    assert pay_data["undo_action_id"] is not None
 
     ramesh_detail = client.get(f"/api/customers/{ramesh['id']}").json()
     assert ramesh_detail["customer"]["udharo_balance"] == 940.0
@@ -141,28 +115,22 @@ def test_full_ramesh_udharo_lifecycle_end_to_end(client: TestClient) -> None:
 def test_negative_stock_guard_blocks_confirm_when_stock_drops_after_staging(
     client: TestClient,
 ) -> None:
-    # Stage sale of 40 packs of Frooti (48 available at staging time)
-    first_stage = client.post(
-        "/api/chat",
-        json={"message": "Ramesh Traders took 40 packs of Frooti on udharo"},
-    ).json()
-    first_action_id = first_stage["pending_action"]["id"]
-
-    # Stage & confirm another sale of 20 packs first (drops Frooti from 48 -> 28)
-    second_stage = client.post(
+    # Auto-execute sale of 20 packs (drops Frooti from 48 -> 28)
+    first = client.post(
         "/api/chat",
         json={"message": "Nitin Sharma bought 20 packs of Frooti paid cash"},
     ).json()
-    second_confirm = client.post(f"/api/actions/{second_stage['pending_action']['id']}/confirm")
-    assert second_confirm.status_code == 200
+    assert first["auto_executed"] is True
 
-    # Now confirming the first 40-pack sale must be blocked (28 < 40) with 409 Conflict
-    blocked = client.post(f"/api/actions/{first_action_id}/confirm")
-    assert blocked.status_code == 409
-    blocked_data = blocked.json()
-    assert blocked_data["error"] == "conflict_error"
-    assert "insufficient stock" in blocked_data["detail"].lower()
-    assert_valid_spoken_fields(blocked_data)
+    # Attempting to sell 40 packs when only 28 remain is blocked cleanly
+    blocked = client.post(
+        "/api/chat",
+        json={"message": "Ramesh Traders took 40 packs of Frooti on udharo"},
+    ).json()
+    assert blocked["auto_executed"] is False
+    assert blocked["hud_state"] == "alert"
+    assert "only 28" in blocked["reply"].lower()
+    assert_valid_spoken_fields(blocked)
 
     # Stock remains 28 (never negative) and Ramesh Traders Udharo remains 0
     inv = client.get("/api/inventory").json()
@@ -185,7 +153,7 @@ def test_cancel_pending_action_leaves_all_data_untouched(client: TestClient) -> 
 
     staged = client.post(
         "/api/chat",
-        json={"message": "Ramesh took 10 packs of Frooti on udharo"},
+        json={"message": "Draft a message to Ramesh about new Frooti stock"},
     ).json()
     action_id = staged["pending_action"]["id"]
 
@@ -247,18 +215,10 @@ def test_voice_transcript_wrapper_and_stock_update_alert_refresh(client: TestCli
     assert voice_resp.status_code == 200
     voice_data = voice_resp.json()
     assert_valid_spoken_fields(voice_data)
-    assert voice_data["hud_state"] == "awaiting_confirmation"
-    action = voice_data["pending_action"]
-    assert action is not None
-    assert action["action_type"] == "update_stock"
-
-    # Confirming raises Wai Wai Noodles from 12 -> 32 (above threshold 20), resolving its low-stock alert
-    confirm_resp = client.post(f"/api/actions/{action['id']}/confirm")
-    assert confirm_resp.status_code == 200
-    confirm_data = confirm_resp.json()
-    assert_valid_spoken_fields(confirm_data)
-    assert confirm_data["dashboard_state"]["inventory_summary"]["low_stock_count"] == 1
-    assert confirm_data["dashboard_state"]["alerts_summary"]["by_type"]["low_stock"] == 1
+    assert voice_data["hud_state"] == "success"
+    assert voice_data["auto_executed"] is True
+    assert voice_data["dashboard_state"]["inventory_summary"]["low_stock_count"] == 1
+    assert voice_data["dashboard_state"]["alerts_summary"]["by_type"]["low_stock"] == 1
 
 
 def test_pluggable_ai_client_supports_cloud_tool_calls_and_local_json_fallback(
@@ -362,9 +322,8 @@ def test_edge_cases_whitespace_overlapping_customer_and_invalid_tool_args(
         json={"message": "Ramesh Sharma took 2 packs of Frooti on udharo"},
     )
     assert stage_sharma.status_code == 200
-    sharma_action = stage_sharma.json()["pending_action"]
-    assert sharma_action is not None
-    assert sharma_action["diff_preview"]["customer_name"] == "Ramesh Sharma"
+    assert stage_sharma.json()["auto_executed"] is True
+    assert "Ramesh Sharma" in stage_sharma.json()["reply"]
 
     # 3. Non-numeric LLM tool argument returns graceful 200 clarification instead of 500
     class FakeHttpResponse(io.BytesIO):

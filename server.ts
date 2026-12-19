@@ -94,10 +94,11 @@ interface LedgerRecord {
   description: string;
   category: string;
   amount: number;
+  cogs?: number;
   paidAmount?: number;
   customerId?: string;
   isPayment?: boolean;
-  items?: Array<{name: string; quantity: number; unit_price: number; total: number}>;
+  items?: Array<{name: string; quantity: number; unit_price: number; unit_cost?: number; total: number}>;
   source: string;
   partyName?: string; // Optional link to a Customer or Retailer name
   createdAt: number;
@@ -456,7 +457,7 @@ function backendFetch(uid: string, url: string, options: RequestInit = {}) {
 app.use('/api/aastra', requireAuth, async (req: AuthedRequest, res: Response) => {
   const targetPath = req.originalUrl.replace(/^\/api\/aastra/, '') || '/';
   const uid = req.currentUser!.id;
-  if (!/^\/api\/(?:chat|bills\/upload|actions\/\d+\/(?:confirm|cancel)|demo\/reset)$/.test(targetPath)
+  if (!/^\/api\/(?:chat|bills\/upload|actions\/\d+\/(?:confirm|cancel|undo)|demo\/reset)$/.test(targetPath)
       || (targetPath === '/api/demo/reset' && uid !== demoId)) {
     res.status(403).json({error: 'Unsupported workspace action.'});
     return;
@@ -706,19 +707,21 @@ async function fetchLiveAastraWorkspace(uid: string) {
     }>;
   };
   const txData = (await txRes.json()) as {
+    summary?: Record<string, unknown>;
     transactions: Array<{
       id: number;
       type: string;
       vendor_or_customer: string;
       payment_status: string;
       total_amount: number;
+      cost_of_goods_sold?: number;
       bill_number: string | null;
       bill_date: string | null;
       audit_status: string;
       audit_notes: string;
       customer_id: number | null;
       paid_amount: number;
-      items: Array<{ name: string; quantity: number; unit_price: number; total: number }>;
+      items: Array<{ name: string; quantity: number; unit_price: number; unit_cost?: number; total: number }>;
       created_at: string;
     }>;
   };
@@ -770,6 +773,7 @@ async function fetchLiveAastraWorkspace(uid: string) {
       description: `${firstItem}${refTag}${statusTag}`,
       category: mapTxCategory(tx.type, tx.audit_notes || ''),
       amount: tx.total_amount,
+      cogs: tx.cost_of_goods_sold ?? 0,
       paidAmount: tx.paid_amount,
       items: tx.items,
       isPayment: tx.type === 'customer_payment' && !tx.audit_notes.startsWith('['),
@@ -793,6 +797,7 @@ async function fetchLiveAastraWorkspace(uid: string) {
       alerts: alertsData,
       suggestions: pulseData,
       loanReadiness: loanData,
+      financialSummary: txData.summary ?? null,
       customersSummary: custData.summary,
     },
   };

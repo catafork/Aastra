@@ -334,3 +334,17 @@ test('credit sales, payments and paise stay separate in cash flow and revenue', 
   assert.equal(totals.totalInflow, 3.51);
   assert.equal(totals.netCashFlow, 3.50);
 });
+
+test('COGS-aware estimated profit separates stock purchases from operating expenses', () => {
+  const common = { date: '2026-12-20', source: 'Manual' as const, description: 'Test' };
+  const totals = computeAccountingTotals([
+    { ...common, id: '1', category: 'Sale', amount: 1200, paidAmount: 500, cogs: 950 },
+    { ...common, id: '2', category: 'Purchase', amount: 2000, paidAmount: 2000 },
+    { ...common, id: '3', category: 'Expense', amount: 100, paidAmount: 100 },
+    { ...common, id: '4', category: 'Other Income', isPayment: true, amount: 400, paidAmount: 400 },
+  ]);
+  assert.equal(totals.netSales, 1200);
+  assert.equal(totals.cogs, 950);
+  assert.equal(totals.estimatedProfit, 150); // 1200 - 950 - 100 (purchase excluded from profit)
+  assert.equal(totals.netCashFlow, -1200); // (500 + 400) - (2000 + 100)
+});
