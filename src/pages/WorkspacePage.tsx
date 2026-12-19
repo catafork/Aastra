@@ -132,6 +132,9 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
   const [aastraState, setAastraState] = useState<AastraLiveState | null>(null);
   const [aastraPending, setAastraPending] = useState<AastraPendingAction | null>(null);
   const [lastBillReport, setLastBillReport] = useState<AastraBillUploadResponse | null>(null);
+  const [unmatchedDecisions, setUnmatchedDecisions] = useState<
+    Record<string, { action: 'expense_only' | 'add_to_stock'; sellingPrice: string }>
+  >({});
   const [activeStripPanel, setActiveStripPanel] = useState<'none' | 'alerts' | 'loan'>('none');
   const billInputRef = useRef<HTMLInputElement | null>(null);
   const confirmCardRef = useRef<HTMLDivElement | null>(null);
@@ -433,14 +436,35 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
 
   const handleConfirmAastraPending = async () => {
     if (!aastraPending) return;
+    const decisions =
+      lastBillReport?.smart_split.unmatched_items.map((item) => {
+        const dec = unmatchedDecisions[item.name];
+        const action = dec?.action ?? 'expense_only';
+        return {
+          name: item.name,
+          action,
+          selling_price: action === 'add_to_stock' ? Number(dec?.sellingPrice ?? 0) : undefined,
+        };
+      }) ?? [];
+    const invalidItem = decisions.find(
+      (d) => d.action === 'add_to_stock' && (!d.selling_price || d.selling_price <= 0)
+    );
+    if (invalidItem) {
+      setRailError(`Enter a selling price greater than Rs. 0 to add "${invalidItem.name}" to stock.`);
+      return;
+    }
     setBusy(true);
     setAastraThinking(true);
     setError(null);
     setRailError(null);
     try {
-      const res = await apiAastraConfirmAction(aastraPending.id);
+      const res = await apiAastraConfirmAction(
+        aastraPending.id,
+        decisions.length > 0 ? { unmatched_decisions: decisions } : undefined
+      );
       setAastraPending(null);
       setLastBillReport(null);
+      setUnmatchedDecisions({});
       setCommandResult((prev) =>
         prev
           ? { ...prev, assistantReply: res.tts_text, spokenText: res.tts_text }
@@ -503,6 +527,15 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
     try {
       const res = await apiAastraUploadBill(file);
       setLastBillReport(res);
+      const initialDecisions: Record<
+        string,
+        { action: 'expense_only' | 'add_to_stock'; sellingPrice: string }
+      > = {};
+      for (const item of res.smart_split.unmatched_items) {
+        const suggested = item.unit_price > 0 ? String(Math.ceil(item.unit_price * 1.2)) : '';
+        initialDecisions[item.name] = { action: 'expense_only', sellingPrice: suggested };
+      }
+      setUnmatchedDecisions(initialDecisions);
       setAastraPending(res.pending_action);
       setLastHeard(`Scanned paper bill: ${res.filename}`);
       setCommandResult({
@@ -2593,12 +2626,85 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                             </p>
                           )}
                           {lastBillReport.smart_split.unmatched_items.length > 0 && (
-                            <p className="text-[#60717d]">
-                              Expense-only items:{' '}
-                              {lastBillReport.smart_split.unmatched_items
-                                .map((u) => `${u.name} (x${u.quantity})`)
-                                .join(', ')}
-                            </p>
+                            <div className="space-y-1.5 pt-1 border-t border-[#e6ecf0]">
+                              <p className="text-[11px] font-medium text-[#526370]">
+                                Unmatched items (choose per item):
+                              </p>
+                              {lastBillReport.smart_split.unmatched_items.map((u) => {
+                                const dec = unmatchedDecisions[u.name] ?? {
+                                  action: 'expense_only' as const,
+                                  sellingPrice:
+                                    u.unit_price > 0 ? String(Math.ceil(u.unit_price * 1.2)) : '',
+                                };
+                                return (
+                                  <div
+                                    key={u.name}
+                                    className="p-2 rounded bg-[#f7f9fb] border border-[#e3e9ed] space-y-1.5"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-[11.5px] font-medium text-[#101b22] truncate">
+                                        {u.name} (x{u.quantity})
+                                      </span>
+                                      <div className="inline-flex rounded bg-white border border-[#d6dfe5] overflow-hidden shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setUnmatchedDecisions((prev) => ({
+                                              ...prev,
+                                              [u.name]: { ...dec, action: 'expense_only' },
+                                            }))
+                                          }
+                                          className={`px-2 py-0.5 text-[10.5px] cursor-pointer ${
+                                            dec.action === 'expense_only'
+                                              ? 'bg-[#101b22] text-white font-medium'
+                                              : 'text-[#526370] hover:text-[#101b22]'
+                                          }`}
+                                        >
+                                          Expense Only
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setUnmatchedDecisions((prev) => ({
+                                              ...prev,
+                                              [u.name]: { ...dec, action: 'add_to_stock' },
+                                            }))
+                                          }
+                                          className={`px-2 py-0.5 text-[10.5px] cursor-pointer ${
+                                            dec.action === 'add_to_stock'
+                                              ? 'bg-[#1c5e3a] text-white font-medium'
+                                              : 'text-[#526370] hover:text-[#101b22]'
+                                          }`}
+                                        >
+                                          Add to Stock
+                                        </button>
+                                      </div>
+                                    </div>
+                                    {dec.action === 'add_to_stock' && (
+                                      <div className="flex items-center gap-2">
+                                        <label className="text-[10.5px] text-[#526370] shrink-0">
+                                          Selling Price (Rs.):
+                                        </label>
+                                        <input
+                                          type="number"
+                                          min="0.01"
+                                          step="0.01"
+                                          value={dec.sellingPrice}
+                                          onChange={(e) =>
+                                            setUnmatchedDecisions((prev) => ({
+                                              ...prev,
+                                              [u.name]: { ...dec, sellingPrice: e.target.value },
+                                            }))
+                                          }
+                                          placeholder="e.g. 200"
+                                          className="w-24 px-2 py-0.5 text-[11.5px] rounded border border-[#cfd9e0] bg-white text-[#101b22]"
+                                        />
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
                           )}
                         </>
                       )}

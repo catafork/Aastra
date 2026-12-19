@@ -232,14 +232,29 @@ export async function apiAastraChat(
   });
 }
 
-export async function apiAastraConfirmAction(actionId: number): Promise<{
+export interface UnmatchedBillItemDecision {
+  name: string;
+  action: 'expense_only' | 'add_to_stock';
+  selling_price?: number;
+  unit?: string;
+  category?: string;
+}
+
+export async function apiAastraConfirmAction(
+  actionId: number,
+  options?: { unmatched_decisions?: UnmatchedBillItemDecision[] }
+): Promise<{
   status: string;
   hud_state: string;
   tts_text: string;
 }> {
+  const init: RequestInit = { method: 'POST' };
+  if (options?.unmatched_decisions && options.unmatched_decisions.length > 0) {
+    init.body = JSON.stringify({ unmatched_decisions: options.unmatched_decisions });
+  }
   return apiRequest<{ status: string; hud_state: string; tts_text: string }>(
     `/api/aastra/api/actions/${actionId}/confirm`,
-    { method: 'POST' }
+    init
   );
 }
 
@@ -299,6 +314,7 @@ export interface AastraBillUploadResponse {
     unmatched_items: Array<{
       name: string;
       quantity: number;
+      unit_price: number;
       computed_total: number;
       reason: string;
     }>;

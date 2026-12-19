@@ -463,6 +463,23 @@ class ChatResponse(SpokenResponse):
     customer_reminder: CustomerReminderResponse | None = None
 
 
+class UnmatchedBillItemDecision(BaseModel):
+    """Owner's choice for an unmatched line item in a scanned paper bill."""
+
+    name: str = Field(..., min_length=1)
+    action: Literal["expense_only", "add_to_stock"] = "expense_only"
+    selling_price: float | None = None
+    unit: str | None = None
+    category: str | None = None
+    reorder_threshold: float | None = None
+
+
+class ConfirmActionRequest(BaseModel):
+    """Optional confirmation payload (e.g. unmatched paper bill item choices)."""
+
+    unmatched_decisions: list[UnmatchedBillItemDecision] = Field(default_factory=list)
+
+
 class DashboardStateSnapshot(BaseModel):
     """Fresh dashboard snapshot returned immediately after confirming a Pending Action."""
 

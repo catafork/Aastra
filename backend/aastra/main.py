@@ -28,6 +28,7 @@ from aastra.schemas import (
     BusinessPulseResponse,
     ChatRequest,
     ChatResponse,
+    ConfirmActionRequest,
     CustomerCreateRequest,
     CustomerDetailResponse,
     CustomerPaymentRequest,
@@ -352,9 +353,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response_model=ActionResolutionResponse,
         tags=["Confirmation Gate"],
     )
-    def confirm_action(action_id: int) -> ActionResolutionResponse:
+    def confirm_action(
+        action_id: int,
+        body: ConfirmActionRequest | None = None,
+    ) -> ActionResolutionResponse:
         """Execute a staged Pending Action atomically in 1 click and return fresh state."""
-        return confirm_pending_action(workspace.get(), action_id)
+        decisions = (
+            [d.model_dump() for d in body.unmatched_decisions]
+            if body is not None and body.unmatched_decisions
+            else None
+        )
+        return confirm_pending_action(
+            workspace.get(),
+            action_id,
+            unmatched_decisions=decisions,
+        )
 
     @app.post(
         "/api/actions/{action_id}/cancel",

@@ -34,8 +34,8 @@
 | 04 | **Gemini 2.5 Flash-Lite Provider, Fallback, Grounded Matching & Paid-by-Default** | 02, 03 | `done` | [04-gemini-provider-grounded-matching-and-paid-by-default.md](./.scratch/aastra-stabilization/issues/04-gemini-provider-grounded-matching-and-paid-by-default.md) |
 | 05 | **Smart Hybrid Auto-Execute, 1-Click Undo, Price Recovery & Customer-Scoped AASTRA** | 04 | `done` | [05-smart-hybrid-auto-execute-undo-and-customer-aastra.md](./.scratch/aastra-stabilization/issues/05-smart-hybrid-auto-execute-undo-and-customer-aastra.md) |
 | 06 | **COGS-Aware Shop-Owner Accounting & Real-Time Dashboard KPIs** | 02, 03 | `done` | [06-cogs-aware-accounting-and-realtime-kpis.md](./.scratch/aastra-stabilization/issues/06-cogs-aware-accounting-and-realtime-kpis.md) |
-| 07 | **Airtight Scan Paper Bill — Server-Side Duplicate Guard, Unmatched Items & Clean Delete** | 02, 04, 06 | `ready-for-agent` | [07-airtight-scan-paper-bill.md](./.scratch/aastra-stabilization/issues/07-airtight-scan-paper-bill.md) |
-| 08 | **Full Navigation, Filter, Real-Time Sync & Pitch End-to-End Verification** | 05, 06, 07 | `ready-for-agent` | [08-full-navigation-and-pitch-e2e-verification.md](./.scratch/aastra-stabilization/issues/08-full-navigation-and-pitch-e2e-verification.md) |
+| 07 | **Airtight Scan Paper Bill — Server-Side Duplicate Guard, Unmatched Items & Clean Delete** | 02, 04, 06 | `done` | [07-airtight-scan-paper-bill.md](./.scratch/aastra-stabilization/issues/07-airtight-scan-paper-bill.md) |
+| 08 | **Full Navigation, Filter, Real-Time Sync & Pitch End-to-End Verification** | 05, 06, 07 | `done` | [08-full-navigation-and-pitch-e2e-verification.md](./.scratch/aastra-stabilization/issues/08-full-navigation-and-pitch-e2e-verification.md) |
 
 ---
 

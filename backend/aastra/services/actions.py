@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -483,8 +484,26 @@ def _resolve_bill_discrepancy_alerts(conn: sqlite3.Connection, term: str) -> int
     return int(cursor.rowcount)
 
 
+def _generate_bill_sku(conn: sqlite3.Connection, name: str) -> str:
+    """Generate a unique SKU for a newly added item from a scanned paper bill."""
+    prefix = re.sub(r"[^A-Z0-9]+", "", name.upper())[:6] or "ITEM"
+    base = f"SKU-{prefix}"
+    candidate = base
+    suffix = 1
+    while conn.execute(
+        "SELECT 1 FROM inventory WHERE LOWER(TRIM(sku)) = LOWER(TRIM(?))",
+        (candidate,),
+    ).fetchone() is not None:
+        suffix += 1
+        candidate = f"{base}-{suffix}"
+    return candidate
+
+
 def _execute_record_bill(
-    conn: sqlite3.Connection, payload: dict[str, Any], now_iso: str
+    conn: sqlite3.Connection,
+    payload: dict[str, Any],
+    now_iso: str,
+    unmatched_decisions: list[dict[str, Any]] | None = None,
 ) -> str:
     vendor_name = str(payload.get("vendor_name") or "Unknown Vendor").strip()
     raw_bill_number = payload.get("bill_number")
@@ -493,8 +512,7 @@ def _execute_record_bill(
     bill_date = str(raw_bill_date).strip() if raw_bill_date else business_date()
 
     items = payload.get("items")
-    items_list = items if isinstance(items, list) else []
-    items_json = json.dumps(items_list)
+    items_list = [dict(i) for i in items if isinstance(i, dict)] if isinstance(items, list) else []
 
     subtotal = round(float(payload.get("subtotal", 0.0)), 2)
     tax = round(float(payload.get("tax", 0.0)), 2)
@@ -511,6 +529,134 @@ def _execute_record_bill(
             raise HTTPException(status_code=409, detail="Invalid bill lines. Please scan again.")
     if total_amount <= 0:
         raise HTTPException(status_code=409, detail="Bill total must be positive.")
+
+    # Validate any unmatched item decisions before mutating anything.
+    decisions_by_name: dict[str, dict[str, Any]] = {}
+    if unmatched_decisions:
+        for dec in unmatched_decisions:
+            if not isinstance(dec, dict):
+                continue
+            dec_name = str(dec.get("name") or "").strip().lower()
+            if not dec_name:
+                continue
+            action_choice = str(dec.get("action") or "expense_only").strip().lower()
+            if action_choice == "add_to_stock":
+                raw_sp = dec.get("selling_price")
+                if raw_sp is None or float(raw_sp) <= 0:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Selling price must be greater than zero to add '{dec.get('name')}' to stock.",
+                    )
+            decisions_by_name[dec_name] = dec
+
+    # Apply Smart Split matched stock increments first and track movements for clean deletion.
+    matched_updates = payload.get("matched_stock_updates")
+    updated_sku_count = 0
+    stock_movements: list[dict[str, Any]] = []
+    if isinstance(matched_updates, list):
+        for upd in matched_updates:
+            if not isinstance(upd, dict):
+                continue
+            inv_id = int(upd["inventory_id"])
+            delta = round(float(upd.get("delta", 0.0)), 2)
+            if delta <= 0:
+                continue
+            inv_row = conn.execute(
+                "SELECT id, quantity FROM inventory WHERE id = ?",
+                (inv_id,),
+            ).fetchone()
+            if inv_row is None:
+                raise HTTPException(status_code=409, detail="A matched item was removed. Please scan again.")
+            new_qty = round(float(inv_row["quantity"]) + delta, 2)
+            conn.execute(
+                "UPDATE inventory SET quantity = ?, updated_at = ? WHERE id = ?",
+                (new_qty, now_iso, inv_id),
+            )
+            stock_movements.append(
+                {
+                    "inventory_id": inv_id,
+                    "stock_delta": delta,
+                    "created_by_bill": False,
+                }
+            )
+            updated_sku_count += 1
+
+    # Handle opted-in unmatched items -> Add to Stock (Expense Only creates no SKU).
+    unmatched_items = payload.get("unmatched_items")
+    added_sku_count = 0
+    if isinstance(unmatched_items, list) and decisions_by_name:
+        for u_item in unmatched_items:
+            if not isinstance(u_item, dict):
+                continue
+            u_name = str(u_item.get("name") or "").strip()
+            dec = decisions_by_name.get(u_name.lower())
+            if dec is None or str(dec.get("action") or "expense_only").strip().lower() != "add_to_stock":
+                continue
+            u_qty = round(float(u_item.get("quantity", 0.0)), 2)
+            if u_qty <= 0:
+                continue
+            u_cost = round(float(u_item.get("unit_price", 0.0)), 2)
+            u_selling_price = round(float(dec["selling_price"]), 2)
+            u_unit = str(dec.get("unit") or "pcs").strip() or "pcs"
+            u_category = str(dec.get("category") or "General").strip() or "General"
+            u_reorder = round(float(dec.get("reorder_threshold") or 5.0), 2)
+
+            existing_inv = conn.execute(
+                "SELECT id, quantity FROM inventory WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))",
+                (u_name,),
+            ).fetchone()
+            if existing_inv is not None:
+                inv_id = int(existing_inv["id"])
+                new_qty = round(float(existing_inv["quantity"]) + u_qty, 2)
+                conn.execute(
+                    "UPDATE inventory SET quantity = ?, unit_cost = ?, selling_price = ?, updated_at = ? WHERE id = ?",
+                    (new_qty, u_cost, u_selling_price, now_iso, inv_id),
+                )
+                stock_movements.append(
+                    {
+                        "inventory_id": inv_id,
+                        "stock_delta": u_qty,
+                        "created_by_bill": False,
+                    }
+                )
+            else:
+                sku = _generate_bill_sku(conn, u_name)
+                cursor = conn.execute(
+                    """
+                    INSERT INTO inventory (
+                        sku, name, category, quantity, unit,
+                        unit_cost, selling_price, reorder_threshold,
+                        supplier_name, supplier_contact, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sku,
+                        u_name,
+                        u_category,
+                        u_qty,
+                        u_unit,
+                        u_cost,
+                        u_selling_price,
+                        u_reorder,
+                        vendor_name,
+                        "",
+                        now_iso,
+                    ),
+                )
+                inv_id = int(cursor.lastrowid or 0)
+                stock_movements.append(
+                    {
+                        "inventory_id": inv_id,
+                        "stock_delta": u_qty,
+                        "created_by_bill": True,
+                    }
+                )
+            added_sku_count += 1
+
+    # Record stock movements on items_json so clean bill deletion reverses stock atomically.
+    if stock_movements:
+        items_list.extend(stock_movements)
+    items_json = json.dumps(items_list)
 
     bill_image_path = (
         str(payload["bill_image_path"]) if payload.get("bill_image_path") else None
@@ -595,30 +741,6 @@ def _execute_record_bill(
             ),
         )
 
-    # Apply Smart Split matched stock increments (never auto-create unmatched SKUs).
-    matched_updates = payload.get("matched_stock_updates")
-    updated_sku_count = 0
-    if isinstance(matched_updates, list):
-        for upd in matched_updates:
-            if not isinstance(upd, dict):
-                continue
-            inv_id = int(upd["inventory_id"])
-            delta = round(float(upd.get("delta", 0.0)), 2)
-            if delta <= 0:
-                continue
-            inv_row = conn.execute(
-                "SELECT id, quantity FROM inventory WHERE id = ?",
-                (inv_id,),
-            ).fetchone()
-            if inv_row is None:
-                raise HTTPException(status_code=409, detail="A matched item was removed. Please scan again.")
-            new_qty = round(float(inv_row["quantity"]) + delta, 2)
-            conn.execute(
-                "UPDATE inventory SET quantity = ?, updated_at = ? WHERE id = ?",
-                (new_qty, now_iso, inv_id),
-            )
-            updated_sku_count += 1
-
     # Resolve related bill_discrepancy alerts.
     resolved_alerts = 0
     if bill_number:
@@ -629,10 +751,11 @@ def _execute_record_bill(
     parts = [
         f"Confirmed. Saved {audit_status} bill from {vendor_name} for {format_npr_spoken(total_amount)}"
     ]
-    if updated_sku_count > 0:
+    total_touched = updated_sku_count + added_sku_count
+    if total_touched > 0:
         parts.append(
-            f"and updated stock for {updated_sku_count} inventory "
-            f"item{'s' if updated_sku_count != 1 else ''}"
+            f"and updated stock for {total_touched} inventory "
+            f"item{'s' if total_touched != 1 else ''}"
         )
     if resolved_alerts > 0:
         parts.append(
@@ -642,7 +765,11 @@ def _execute_record_bill(
     return " ".join(parts) + "."
 
 
-def confirm_pending_action(db_path: Path, action_id: int) -> ActionResolutionResponse:
+def confirm_pending_action(
+    db_path: Path,
+    action_id: int,
+    unmatched_decisions: list[dict[str, Any]] | None = None,
+) -> ActionResolutionResponse:
     """Execute a staged Pending Action atomically in 1 click and return fresh state."""
     now_iso = _utc_now_iso()
     with db_session(db_path) as conn:
@@ -684,7 +811,7 @@ def confirm_pending_action(db_path: Path, action_id: int) -> ActionResolutionRes
         elif action_type == "send_message":
             spoken = _execute_send_message(conn, payload)
         elif action_type == "record_bill":
-            spoken = _execute_record_bill(conn, payload, now_iso)
+            spoken = _execute_record_bill(conn, payload, now_iso, unmatched_decisions=unmatched_decisions)
         else:
             raise HTTPException(
                 status_code=409,

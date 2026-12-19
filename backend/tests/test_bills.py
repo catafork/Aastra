@@ -356,4 +356,174 @@ def test_qa_regressions_stale_flagged_confirm_negative_values_and_rounding_toler
     assert "total_mismatch" not in rnd_types
 
 
+def test_duplicate_bill_confirm_strictly_rejected_server_side(client: TestClient) -> None:
+    """Attempting to confirm a flagged duplicate bill is strictly rejected with 409 Conflict."""
+    primary_resp = client.post(
+        "/api/bills/upload",
+        files={"file": ("duplicate_cg_bill.jpg", b"fake-jpeg", "image/jpeg")},
+    )
+    assert primary_resp.status_code == 200
+    primary_body = primary_resp.json()
+    assert primary_body["audit"]["is_duplicate"] is True
+    action_id = primary_body["pending_action"]["id"]
+
+    confirm_resp = client.post(f"/api/actions/{action_id}/confirm")
+    assert confirm_resp.status_code == 409
+
+    # Fallback duplicate (vendor + date + total, no bill number) is also rejected with 409.
+    fallback_resp = client.post(
+        "/api/bills/upload",
+        files={"file": ("duplicate_no_num_cg.jpg", b"fake-jpeg", "image/jpeg")},
+    )
+    assert fallback_resp.status_code == 200
+    fallback_id = fallback_resp.json()["pending_action"]["id"]
+    assert client.post(f"/api/actions/{fallback_id}/confirm").status_code == 409
+
+
+def test_unmatched_item_add_to_stock_with_price_validation_and_expense_only(
+    client: TestClient,
+) -> None:
+    """Owner can toggle unmatched bill items between Expense Only and Add to Stock (selling_price > 0)."""
+    mock_bill = {
+        "vendor_name": "Himalayan Beverage Distributors",
+        "bill_number": "BILL-HBD-2026-150",
+        "bill_date": "2026-12-17",
+        "line_items": [
+            {
+                "name": "Frooti Pack",
+                "quantity": 10,
+                "unit_price": 95.0,
+                "printed_line_total": 950.0,
+            },
+            {
+                "name": "Green Tea Box",
+                "quantity": 12,
+                "unit_price": 150.0,
+                "printed_line_total": 1800.0,
+            },
+            {
+                "name": "Delivery Fuel Surcharge",
+                "quantity": 1,
+                "unit_price": 200.0,
+                "printed_line_total": 200.0,
+            },
+        ],
+        "printed_subtotal": 2950.0,
+        "tax": 0.0,
+        "printed_total": 2950.0,
+    }
+
+    upload_resp = client.post(
+        "/api/bills/upload",
+        files={"file": ("unmatched_toggle.png", json.dumps(mock_bill).encode("utf-8"), "image/png")},
+    )
+    assert upload_resp.status_code == 200
+    action_id = upload_resp.json()["pending_action"]["id"]
+
+    # Invalid selling_price <= 0 must be rejected without mutating state.
+    bad_confirm = client.post(
+        f"/api/actions/{action_id}/confirm",
+        json={
+            "unmatched_decisions": [
+                {"name": "Green Tea Box", "action": "add_to_stock", "selling_price": 0},
+            ]
+        },
+    )
+    assert bad_confirm.status_code in (400, 422)
+
+    # Confirm with Green Tea Box -> Add to Stock (Rs. 210) and Delivery Fuel Surcharge -> Expense Only.
+    ok_confirm = client.post(
+        f"/api/actions/{action_id}/confirm",
+        json={
+            "unmatched_decisions": [
+                {
+                    "name": "Green Tea Box",
+                    "action": "add_to_stock",
+                    "selling_price": 210.0,
+                    "unit": "box",
+                    "category": "Beverages",
+                },
+                {
+                    "name": "Delivery Fuel Surcharge",
+                    "action": "expense_only",
+                },
+            ]
+        },
+    )
+    assert ok_confirm.status_code == 200
+
+    inv_resp = client.get("/api/inventory").json()
+    items_by_name = {
+        item["name"]: item
+        for group in inv_resp["categories"]
+        for item in group["items"]
+    }
+    assert "Green Tea Box" in items_by_name
+    assert items_by_name["Green Tea Box"]["quantity"] == 12.0
+    assert items_by_name["Green Tea Box"]["unit_cost"] == 150.0
+    assert items_by_name["Green Tea Box"]["selling_price"] == 210.0
+    assert "Delivery Fuel Surcharge" not in items_by_name
+    assert items_by_name["Frooti Pack"]["quantity"] == 58.0  # 48 + 10
+
+
+def test_delete_confirmed_scanned_bill_reverses_stock_cash_and_loan_readiness(
+    client: TestClient,
+) -> None:
+    """Deleting a confirmed scanned bill atomically reverses stock, cash flow, and loan readiness."""
+    inv_before = client.get("/api/inventory").json()
+    frooti_before = next(
+        item["quantity"]
+        for g in inv_before["categories"]
+        for item in g["items"]
+        if item["name"] == "Frooti Pack"
+    )
+    tx_before = client.get("/api/transactions").json()
+    loan_before = client.get("/api/finance/loan-readiness").json()
+
+    upload_resp = client.post(
+        "/api/bills/upload",
+        files={"file": ("clean_bill.png", b"fake-png", "image/png")},
+    )
+    assert upload_resp.status_code == 200
+    action_id = upload_resp.json()["pending_action"]["id"]
+
+    confirm_resp = client.post(f"/api/actions/{action_id}/confirm")
+    assert confirm_resp.status_code == 200
+
+    # Find the newly recorded bill transaction.
+    search_resp = client.get("/api/search", params={"q": "BILL-HBD-2026-099"}).json()
+    tx_id = search_resp["spaces"]["finance"][0]["id"]
+
+    # Verify stock increased after confirm.
+    inv_mid = client.get("/api/inventory").json()
+    frooti_mid = next(
+        item["quantity"]
+        for g in inv_mid["categories"]
+        for item in g["items"]
+        if item["name"] == "Frooti Pack"
+    )
+    assert frooti_mid > frooti_before
+
+    # Delete the confirmed scanned bill cleanly.
+    del_resp = client.delete(f"/api/transactions/{tx_id}")
+    assert del_resp.status_code == 200
+
+    # Stock, cash flow, and loan-readiness report are cleanly reversed.
+    inv_after = client.get("/api/inventory").json()
+    frooti_after = next(
+        item["quantity"]
+        for g in inv_after["categories"]
+        for item in g["items"]
+        if item["name"] == "Frooti Pack"
+    )
+    assert frooti_after == frooti_before
+
+    tx_after = client.get("/api/transactions").json()
+    assert tx_after["summary"] == tx_before["summary"]
+
+    loan_after = client.get("/api/finance/loan-readiness").json()
+    assert loan_after["record_hygiene_score"] == loan_before["record_hygiene_score"]
+
+
+
 

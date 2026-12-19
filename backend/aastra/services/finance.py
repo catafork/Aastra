@@ -234,16 +234,22 @@ def delete_transaction(db_path: Path, tx_id: int) -> None:
                 status_code=404, detail=f"Transaction {tx_id} was not found."
             )
 
-        if tx_row["bill_image_path"]:
-            raise HTTPException(status_code=409, detail="Scanned bills require a stock and ledger correction together.")
         for line in json.loads(tx_row["items_json"]):
-            if "inventory_id" in line:
+            if "inventory_id" in line and line.get("stock_delta"):
+                delta = float(line["stock_delta"])
                 restored = conn.execute(
                     "UPDATE inventory SET quantity=round(quantity-?,2), updated_at=? WHERE id=? AND quantity>=?",
-                    (line["stock_delta"], now_iso, line["inventory_id"], line["stock_delta"]),
+                    (delta, now_iso, line["inventory_id"], delta),
                 )
                 if not restored.rowcount:
                     raise HTTPException(status_code=409, detail="Cannot reverse this stock movement.")
+                if line.get("created_by_bill"):
+                    inv_check = conn.execute(
+                        "SELECT quantity FROM inventory WHERE id = ?",
+                        (line["inventory_id"],),
+                    ).fetchone()
+                    if inv_check is not None and float(inv_check["quantity"]) == 0.0:
+                        conn.execute("DELETE FROM inventory WHERE id = ?", (line["inventory_id"],))
         customer_id = tx_row["customer_id"]
         if customer_id is not None:
             c_row = conn.execute(
