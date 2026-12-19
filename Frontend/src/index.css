@@ -1,0 +1,269 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Manrope", system-ui, -apple-system, sans-serif;
+  --font-sans: "Public Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-lime-pulse: #cdfa2e;
+  --color-lime-pulse-hover: #bef015;
+  --color-slate-ink: #101b22;
+  --color-slate-muted: #4d5f6b;
+  --color-sky-backdrop: #6d8fa8;
+  --color-surface-soft: #f4f7f9;
+  --color-hairline: #dfe6ec;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-sans);
+    color: var(--color-slate-ink);
+    background-color: #ffffff;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+
+  html.dark {
+    color: #f4f4f5;
+    background-color: #0c0c0e;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+}
+
+.squircle-xl {
+  border-radius: 26px;
+}
+.squircle-lg {
+  border-radius: 20px;
+}
+.squircle-md {
+  border-radius: 15px;
+}
+.squircle-sm {
+  border-radius: 12px;
+}
+.squircle-btn {
+  border-radius: 12px;
+}
+
+@supports (corner-shape: squircle) {
+  .squircle-xl {
+    border-radius: 34px;
+    corner-shape: squircle;
+  }
+  .squircle-lg {
+    border-radius: 28px;
+    corner-shape: squircle;
+  }
+  .squircle-md {
+    border-radius: 21px;
+    corner-shape: squircle;
+  }
+  .squircle-sm {
+    border-radius: 16px;
+    corner-shape: squircle;
+  }
+  .squircle-btn {
+    border-radius: 16px;
+    corner-shape: squircle;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.aastra-rail-gradient {
+  background: linear-gradient(172deg, #4b6980 0%, #2a3e4d 45%, #162129 100%);
+}
+
+html.dark .aastra-rail-gradient {
+  background: #111114;
+  border: 1px solid #26262b;
+}
+
+html.dark .bg-white {
+  background-color: #141417;
+}
+html.dark .bg-white\/90 {
+  background-color: rgba(12, 12, 14, 0.88);
+}
+html.dark .bg-white\/95 {
+  background-color: rgba(12, 12, 14, 0.94);
+}
+
+html.dark .bg-\[\#e9eef2\],
+html.dark .bg-\[\#eaf0f5\],
+html.dark .bg-\[\#e8eff3\],
+html.dark .bg-\[\#f5f7f9\],
+html.dark .bg-\[\#f5f8fa\],
+html.dark .bg-\[\#0f1920\] {
+  background-color: #0c0c0e;
+}
+
+html.dark .bg-\[\#f0f4f7\],
+html.dark .bg-\[\#f2f5f7\],
+html.dark .bg-\[\#f3f6f8\],
+html.dark .bg-\[\#f4f7f9\],
+html.dark .bg-\[\#f6f8fa\],
+html.dark .bg-\[\#f7f9fb\],
+html.dark .bg-\[\#f8fafb\],
+html.dark .bg-\[\#f9fbfc\],
+html.dark .bg-\[\#fafcfd\],
+html.dark .bg-\[\#eef2f5\],
+html.dark .bg-\[\#dce9f2\] {
+  background-color: #1c1c20;
+}
+
+html.dark .bg-\[\#101b22\] {
+  background-color: #27272c;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+html.dark .hover\:bg-\[\#1e2e3a\]:hover {
+  background-color: #323238;
+}
+
+html.dark .bg-\[\#e8f5ee\],
+html.dark .bg-\[\#edf7f1\],
+html.dark .bg-\[\#eff8f2\] {
+  background-color: rgba(34, 197, 94, 0.12);
+}
+html.dark .bg-\[\#eef6d4\],
+html.dark .bg-\[\#f2f7dd\] {
+  background-color: rgba(205, 250, 46, 0.12);
+}
+html.dark .bg-\[\#fdf1e8\],
+html.dark .bg-\[\#fdf3ef\],
+html.dark .bg-\[\#fdf4ee\] {
+  background-color: rgba(249, 115, 22, 0.12);
+}
+html.dark .bg-\[\#f3f0f4\],
+html.dark .bg-\[\#f4f0f5\] {
+  background-color: rgba(168, 85, 247, 0.12);
+}
+html.dark .bg-\[\#fef3cc\],
+html.dark .bg-\[\#fef8e6\],
+html.dark .bg-\[\#fffdf6\] {
+  background-color: rgba(234, 179, 8, 0.11);
+}
+
+html.dark .hover\:bg-\[\#f4f7f9\]:hover,
+html.dark .hover\:bg-\[\#f8fafb\]:hover,
+html.dark .hover\:bg-\[\#f0f4f7\]:hover,
+html.dark .hover\:bg-\[\#eef2f5\]:hover,
+html.dark .hover\:bg-\[\#e8eff3\]:hover,
+html.dark .hover\:bg-\[\#f9fbfc\]:hover {
+  background-color: #222227;
+}
+html.dark .hover\:bg-\[\#fef8e6\]:hover {
+  background-color: rgba(234, 179, 8, 0.18);
+}
+html.dark .focus\:bg-white:focus {
+  background-color: #1c1c20;
+}
+
+html.dark .text-\[\#101b22\] {
+  color: #f4f4f5;
+}
+html.dark .hover\:text-\[\#101b22\]:hover {
+  color: #ffffff;
+}
+html.dark .text-\[\#2f4b61\],
+html.dark .text-\[\#36546a\],
+html.dark .text-\[\#4d5f6b\],
+html.dark .text-\[\#526370\],
+html.dark .text-\[\#5c6d78\],
+html.dark .text-\[\#5c6f7c\] {
+  color: #a1a1aa;
+}
+html.dark .text-\[\#60717d\],
+html.dark .text-\[\#6b7a85\],
+html.dark .text-\[\#72828d\],
+html.dark .text-\[\#7c8c98\],
+html.dark .text-\[\#8b99a4\],
+html.dark .text-\[\#bfcdd6\] {
+  color: #82828b;
+}
+html.dark .text-\[\#1c5e3a\] {
+  color: #6ee7b7;
+}
+html.dark .text-\[\#415308\] {
+  color: #d9f99d;
+}
+html.dark .text-\[\#5c4863\] {
+  color: #d8b4fe;
+}
+html.dark .text-\[\#8d3719\],
+html.dark .text-\[\#9a4a12\] {
+  color: #fdba74;
+}
+html.dark .text-\[\#5c7e98\] {
+  color: #a1a1aa;
+}
+
+html.dark input::placeholder,
+html.dark textarea::placeholder {
+  color: #63636c;
+}
+
+html.dark .border-\[\#e4e9ee\],
+html.dark .border-\[\#e5ecf1\],
+html.dark .border-\[\#e6edf2\],
+html.dark .border-\[\#e8eef3\],
+html.dark .border-\[\#ebf0f4\],
+html.dark .border-\[\#edf2f5\],
+html.dark .border-\[\#eef2f5\],
+html.dark .border-\[\#dde4ea\],
+html.dark .border-\[\#dfe6ec\],
+html.dark .border-\[\#dce4ea\],
+html.dark .border-\[\#dce4eb\],
+html.dark .border-\[\#d8e1e8\],
+html.dark .border-\[\#d5dee5\],
+html.dark .border-\[\#cfd8e0\],
+html.dark .border-\[\#c3d0da\],
+html.dark .border-\[\#b7c5d0\],
+html.dark .border-\[\#101b22\]\/15 {
+  border-color: #26262b;
+}
+html.dark .border-\[\#bddac7\],
+html.dark .border-\[\#cde3d5\] {
+  border-color: rgba(110, 231, 183, 0.25);
+}
+html.dark .border-\[\#e7c4b8\] {
+  border-color: rgba(253, 186, 116, 0.28);
+}
+html.dark .border-\[\#ead7a1\],
+html.dark .border-\[\#e7c463\] {
+  border-color: rgba(234, 179, 8, 0.3);
+}
+html.dark .border-\[\#101b22\],
+html.dark .focus\:border-\[\#101b22\]:focus {
+  border-color: #52525b;
+}
+html.dark .divide-\[\#edf2f6\] > :not(:first-child),
+html.dark .divide-\[\#f1f5f7\] > :not(:first-child) {
+  border-color: #222227;
+}
+
+html.dark select option {
+  background-color: #141417;
+  color: #f4f4f5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

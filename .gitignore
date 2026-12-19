@@ -1,50 +1,8 @@
-# Secrets
-.env
-.env.*
-*.key
-*.pem
-
-# Databases
-*.db
-*.sqlite
-*.sqlite3
-*.db-journal
-
-# Local AI models & speech
-*.gguf
-*.bin
-*.safetensors
-*.onnx
-models/
-whisper/
-tts/
-
-# Audio, invoices, uploads
-audio/
-recordings/
-invoices/
-uploads/
-
-# WhatsApp session/auth
-auth_info_baileys/
-*.session
-*.session-journal
-
-# Python
-.venv/
-venv/
-__pycache__/
-*.pyc
-.pytest_cache/
-
-# Node / Flutter / build
 node_modules/
 build/
 dist/
-.dart_tool/
-
-# OS junk
-Thumbs.db
+coverage/
 .DS_Store
-# Piper voice models
-voices/
+*.log
+.env*
+!.env.example
