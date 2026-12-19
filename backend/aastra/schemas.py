@@ -451,8 +451,61 @@ class VoiceRequest(BaseModel):
         return stripped
 
 
+AnalystPriority = Literal["critical", "high", "medium", "opportunity"]
+AnalystCategory = Literal[
+    "restock",
+    "udharo",
+    "cashflow",
+    "margin",
+    "growth",
+    "hygiene",
+    "supplier",
+    "inventory",
+]
+AnalystTone = Literal["neutral", "positive", "warning", "danger"]
+AnalystBriefKind = Literal[
+    "business_pulse",
+    "inventory_summary",
+    "financial_summary",
+    "loan_readiness",
+    "supplier_research",
+    "alerts_summary",
+]
+
+
+class AnalystMetric(BaseModel):
+    """Single KPI tile rendered inside a structured AASTRA analyst brief."""
+
+    label: str
+    value: str
+    subtext: str | None = None
+    tone: AnalystTone = "neutral"
+
+
+class AnalystInsight(BaseModel):
+    """Prioritized, impact-quantified analyst recommendation with a 1-click follow-up."""
+
+    priority: AnalystPriority
+    category: AnalystCategory
+    title: str
+    detail: str
+    impact_label: str
+    recommendation: str
+    suggested_prompt: str
+
+
+class AnalystBrief(BaseModel):
+    """Structured executive briefing returned alongside analytical AASTRA chat replies."""
+
+    kind: AnalystBriefKind
+    title: str
+    headline: str
+    metrics: list[AnalystMetric] = Field(default_factory=list)
+    insights: list[AnalystInsight] = Field(default_factory=list)
+
+
 class ChatResponse(SpokenResponse):
-    """AASTRA Brain reply with optional single Pending Action, Undo handle, and Customer reminder."""
+    """AASTRA Brain reply with optional Pending Action, Undo handle, Customer reminder, and Analyst Brief."""
 
     reply: str
     session_id: str
@@ -461,6 +514,7 @@ class ChatResponse(SpokenResponse):
     undo_action_id: int | None = None
     dashboard_state: DashboardStateSnapshot | None = None
     customer_reminder: CustomerReminderResponse | None = None
+    analysis: AnalystBrief | None = None
 
 
 class UnmatchedBillItemDecision(BaseModel):

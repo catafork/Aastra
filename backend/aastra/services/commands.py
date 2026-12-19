@@ -436,12 +436,26 @@ def local_command(
                 return ToolDecision("get_customer_space", {"customer_name": customer["name"]})
     if re.search(r"\b(?:low stock|reorder alerts)\b", text, re.IGNORECASE):
         return ToolDecision("get_low_stock_alerts")
-    if re.search(r"\b(?:focus on today|business pulse|suggestions)\b", text, re.IGNORECASE):
+    if re.search(
+        r"\b(?:focus on today|business pulse|suggestions|business advice|business insights|how is my business|analyze my business|what should i do)\b",
+        text,
+        re.IGNORECASE,
+    ):
         return ToolDecision("get_business_pulse")
     if re.search(r"\bloan readiness\b", text, re.IGNORECASE):
         return ToolDecision("get_loan_readiness")
+    if re.search(
+        r"\b(?:summary|report|overview|status|analyze|analysis|breakdown)\b.*\b(?:stock|inventory)\b|\b(?:stock|inventory)\b.*\b(?:summary|report|overview|status|analysis|breakdown)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return ToolDecision("get_inventory")
     if re.fullmatch(
         r"(?:show (?:me )?)?(?:my )?(?:sales|cash ?flow|profit|financial summary|net balance)",
+        text,
+        re.IGNORECASE,
+    ) or re.search(
+        r"\b(?:profit and cash ?flow|financial summary|profit summary|cash ?flow summary|analyze my profit|how is my profit)\b",
         text,
         re.IGNORECASE,
     ):

@@ -21,6 +21,7 @@ from aastra.formatting import (
     sanitize_tts,
 )
 from aastra.schemas import (
+    AnalystBrief,
     ChatResponse,
     CustomerReminderResponse,
     HudState,
@@ -31,6 +32,14 @@ from aastra.schemas import (
 from aastra.services.actions import execute_action_immediately, stage_pending_action
 from aastra.services.ai_client import AIClient
 from aastra.services.alerts import get_active_alerts
+from aastra.services.analyst import (
+    build_alerts_brief,
+    build_business_pulse_brief,
+    build_financial_brief,
+    build_inventory_brief,
+    build_loan_readiness_brief,
+    build_supplier_brief,
+)
 from aastra.services.commands import candidates, local_command
 from aastra.services.customers import get_customer_detail, get_customers_space
 from aastra.services.finance import compute_financial_kpis, get_loan_readiness_report
@@ -410,6 +419,7 @@ def handle_chat_turn(
     undo_action_id: int | None = None
     dashboard_state = None
     pending_action: PendingActionResponse | None = None
+    analysis: AnalystBrief | None = None
     hud_state: HudState = "alert" if reminder is not None else "idle"
     reply = ""
     tts_text = ""
@@ -596,12 +606,8 @@ def handle_chat_turn(
                 tts_text = reply
         else:
             inv = get_inventory_space(db_path)
-            reply = (
-                f"You have {inv.summary.total_items} inventory items across "
-                f"{inv.summary.total_categories} categories worth "
-                f"{format_npr(inv.summary.total_inventory_value_npr)}. "
-                f"{inv.summary.low_stock_count} items are low on stock."
-            )
+            analysis = build_inventory_brief(db_path)
+            reply = analysis.headline
             tts_text = inv.tts_text
             if inv.summary.low_stock_count > 0:
                 hud_state = "alert"
@@ -611,14 +617,15 @@ def handle_chat_turn(
         alerts = alerts_resp.alerts
         if "low stock" in cleaned_message.lower():
             alerts = [alert for alert in alerts if alert.alert_type == "low_stock"]
+        analysis = build_alerts_brief(alerts)
         if not alerts:
             reply = "All clear! You have no active alerts right now."
             tts_text = reply
             hud_state = "idle"
         else:
-            top_messages = "; ".join(a.message for a in alerts[:4])
+            top_messages = " · ".join(a.message for a in alerts[:3])
             reply = f"You have {len(alerts)} active alerts: {top_messages}"
-            tts_text = reply
+            tts_text = f"You have {len(alerts)} active alerts requiring attention."
             hud_state = "alert"
 
     elif tool_name == "get_customer_space":
@@ -671,22 +678,12 @@ def handle_chat_turn(
 
     elif tool_name == "get_business_pulse":
         live_pulse = live_pulse or get_business_pulse(db_path)
-        if not live_pulse.suggestions:
-            reply = "Your factory Business Pulse is clear right now with no urgent items."
-            tts_text = live_pulse.tts_text
-            hud_state = "alert" if reminder is not None else "idle"
-        else:
-            top_items = "; ".join(
-                f"{card.title} ({card.description})" for card in live_pulse.suggestions[:4]
-            )
-            reply = (
-                f"Here is your live Business Pulse ({live_pulse.summary.high_priority_count} "
-                f"high-priority actions): {top_items}"
-            )
-            tts_text = live_pulse.tts_text
-            hud_state = (
-                "alert" if (reminder is not None or live_pulse.hud_state == "alert") else "idle"
-            )
+        analysis = build_business_pulse_brief(db_path, live_pulse)
+        reply = analysis.headline
+        tts_text = live_pulse.tts_text
+        hud_state = (
+            "alert" if (reminder is not None or live_pulse.hud_state == "alert") else "idle"
+        )
 
     elif tool_name == "research_supplier_prices":
         item_query = str(args.get("item") or args.get("item_name") or "").strip()
@@ -696,28 +693,15 @@ def handle_chat_turn(
             hud_state = "alert"
         else:
             research = research_nepal_suppliers(db_path, item_query)
-            options_summary = "; ".join(
-                f"{q.supplier_name} ({q.city}): {format_npr(q.unit_price_npr)}/{research.unit} "
-                f"(est. {format_npr(q.estimated_total_npr)})"
-                for q in research.suppliers[:3]
-            )
-            reply = f"{research.recommended_action} Options compared: {options_summary}."
+            analysis = build_supplier_brief(research)
+            reply = research.recommended_action
             tts_text = research.tts_text
             hud_state = "idle" if reminder is None else "alert"
 
     elif tool_name == "get_loan_readiness":
         report = get_loan_readiness_report(db_path)
-        top_tip = (
-            f" Next step: {report.improvement_actions[0].description}"
-            if report.improvement_actions
-            else ""
-        )
-        reply = (
-            f"Your factory is in {report.tier} tier with a Record Hygiene Score of "
-            f"{report.record_hygiene_score}/100 and an eligible credit estimate of "
-            f"{format_npr(report.eligible_credit_npr)} (ledger surplus {format_npr(report.net_profit)}, "
-            f"inventory asset value {format_npr(report.inventory_asset_value)}).{top_tip}"
-        )
+        analysis = build_loan_readiness_brief(db_path)
+        reply = analysis.headline
         tts_text = report.tts_text
         hud_state = "alert" if reminder is not None else report.hud_state
 
@@ -727,13 +711,8 @@ def handle_chat_turn(
                 "SELECT type, total_amount, paid_amount, cost_of_goods_sold, items_json, audit_notes FROM transactions"
             ).fetchall()
         kpis = compute_financial_kpis(tx_rows)
-        reply = (
-            f"Net Sales are {format_npr(kpis['net_sales_npr'])}, "
-            f"Net Cash Flow is {format_npr(kpis['net_cash_flow_npr'])}, and "
-            f"Estimated Profit (after {format_npr(kpis['cost_of_goods_sold_npr'])} COGS and "
-            f"{format_npr(kpis['operating_expenses_npr'])} operating expenses) is "
-            f"{format_npr(kpis['estimated_profit_npr'])}."
-        )
+        analysis = build_financial_brief(db_path)
+        reply = analysis.headline
         tts_text = (
             f"Net sales are {format_npr_spoken(kpis['net_sales_npr'])}. "
             f"Net cash flow is {format_npr_spoken(kpis['net_cash_flow_npr'])}. "
@@ -1321,6 +1300,7 @@ def handle_chat_turn(
         undo_action_id=undo_action_id,
         dashboard_state=dashboard_state,
         customer_reminder=reminder,
+        analysis=analysis,
         hud_state=hud_state,
         tts_text=clean_tts,
     )

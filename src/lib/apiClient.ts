@@ -127,6 +127,37 @@ export interface AastraPendingAction {
   created_at: string;
 }
 
+export interface AastraAnalystMetric {
+  label: string;
+  value: string;
+  subtext?: string | null;
+  tone: 'neutral' | 'positive' | 'warning' | 'danger';
+}
+
+export interface AastraAnalystInsight {
+  priority: 'critical' | 'high' | 'medium' | 'opportunity';
+  category: string;
+  title: string;
+  detail: string;
+  impact_label: string;
+  recommendation: string;
+  suggested_prompt: string;
+}
+
+export interface AastraAnalystBrief {
+  kind:
+    | 'business_pulse'
+    | 'inventory_summary'
+    | 'financial_summary'
+    | 'loan_readiness'
+    | 'supplier_research'
+    | 'alerts_summary';
+  title: string;
+  headline: string;
+  metrics: AastraAnalystMetric[];
+  insights: AastraAnalystInsight[];
+}
+
 export interface AastraChatResponse {
   reply: string;
   session_id: string;
@@ -138,6 +169,7 @@ export interface AastraChatResponse {
     udharo_balance: number;
     reminder_text: string;
   } | null;
+  analysis?: AastraAnalystBrief | null;
   hud_state: string;
   tts_text: string;
 }

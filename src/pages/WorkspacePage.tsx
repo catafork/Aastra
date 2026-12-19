@@ -46,6 +46,7 @@ import {
   apiUpdateInventoryItem,
   apiUpdateInventoryStock,
   apiUpdateParty,
+  type AastraAnalystBrief,
   type AastraBillUploadResponse,
   type AastraLiveState,
   type AastraPendingAction,
@@ -203,6 +204,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
       text: string;
       undoActionId?: number;
       undone?: boolean;
+      analysis?: AastraAnalystBrief | null;
     }>
   >([]);
   const [commandInput, setCommandInput] = useState('');
@@ -215,7 +217,12 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
   const recognitionRef = useRef<SpeechRecInstance | null>(null);
 
   const appendRailMessage = useCallback(
-    (role: 'user' | 'assistant' | 'error', text: string, undoActionId?: number) => {
+    (
+      role: 'user' | 'assistant' | 'error',
+      text: string,
+      undoActionId?: number,
+      analysis?: AastraAnalystBrief | null
+    ) => {
       setRailMessages((prev) => [
         ...prev.slice(-11),
         {
@@ -223,6 +230,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
           role,
           text,
           ...(typeof undoActionId === 'number' ? { undoActionId, undone: false } : {}),
+          ...(analysis ? { analysis } : {}),
         },
       ]);
     },
@@ -388,7 +396,8 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
           chatRes.reply,
           chatRes.auto_executed && typeof chatRes.undo_action_id === 'number'
             ? chatRes.undo_action_id
-            : undefined
+            : undefined,
+          chatRes.analysis ?? null
         );
         speakText(chatRes.tts_text);
         if (chatRes.auto_executed || !aastraState?.connected) {
@@ -2480,9 +2489,107 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                       }`}
                     >
                       <span className="block text-[10px] uppercase tracking-wider opacity-65 mb-0.5">
-                        {msg.role === 'user' ? 'You' : msg.role === 'error' ? 'Notice' : 'AASTRA'}
+                        {msg.role === 'user'
+                          ? 'You'
+                          : msg.role === 'error'
+                            ? 'Notice'
+                            : msg.analysis
+                              ? `AASTRA · ${msg.analysis.title}`
+                              : 'AASTRA'}
                       </span>
-                      {msg.text}
+                      {msg.analysis ? (
+                        <div className="space-y-2.5 mt-1">
+                          <p className="text-[12.5px] leading-[1.45] text-white font-medium">
+                            {msg.analysis.headline}
+                          </p>
+                          {msg.analysis.metrics.length > 0 && (
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {msg.analysis.metrics.map((metric, mIdx) => (
+                                <div
+                                  key={`${msg.id}-m-${mIdx}`}
+                                  className="rounded-lg bg-black/30 border border-white/10 px-2 py-1.5"
+                                >
+                                  <span className="block text-[9.5px] uppercase tracking-wider text-white/55">
+                                    {metric.label}
+                                  </span>
+                                  <span
+                                    className={`block text-[13px] font-semibold tabular-nums mt-0.5 ${
+                                      metric.tone === 'positive'
+                                        ? 'text-[#cdfa2e]'
+                                        : metric.tone === 'danger'
+                                          ? 'text-rose-300'
+                                          : metric.tone === 'warning'
+                                            ? 'text-amber-300'
+                                            : 'text-white'
+                                    }`}
+                                  >
+                                    {metric.value}
+                                  </span>
+                                  {metric.subtext && (
+                                    <span className="block text-[10px] text-white/65 leading-tight mt-0.5">
+                                      {metric.subtext}
+                                    </span>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {msg.analysis.insights.length > 0 && (
+                            <div className="space-y-1.5">
+                              {msg.analysis.insights.map((card, cIdx) => {
+                                const badgeClass =
+                                  card.priority === 'critical'
+                                    ? 'bg-rose-500/25 text-rose-200 border-rose-400/40'
+                                    : card.priority === 'high'
+                                      ? 'bg-amber-500/25 text-amber-200 border-amber-400/40'
+                                      : card.priority === 'opportunity'
+                                        ? 'bg-[#cdfa2e]/20 text-[#cdfa2e] border-[#cdfa2e]/40'
+                                        : 'bg-sky-500/20 text-sky-200 border-sky-400/35';
+                                return (
+                                  <div
+                                    key={`${msg.id}-i-${cIdx}`}
+                                    className="rounded-lg bg-black/25 border border-white/10 p-2 space-y-1"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span
+                                        className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wider border ${badgeClass}`}
+                                      >
+                                        {card.priority}
+                                      </span>
+                                      <span className="text-[10.5px] font-semibold text-white/85 tabular-nums truncate">
+                                        {card.impact_label}
+                                      </span>
+                                    </div>
+                                    <p className="text-[12px] font-semibold text-white leading-snug">
+                                      {card.title}
+                                    </p>
+                                    <p className="text-[11px] text-white/75 leading-[1.4]">
+                                      {card.detail}
+                                    </p>
+                                    <p className="text-[11px] text-[#e7f8a8] leading-[1.4]">
+                                      <span className="font-semibold">Next step:</span>{' '}
+                                      {card.recommendation}
+                                    </p>
+                                    {card.suggested_prompt && (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => void runPromptThroughAastra(card.suggested_prompt)}
+                                        className="mt-1 inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/10 hover:bg-[#cdfa2e] hover:text-[#090d10] text-[10.5px] font-medium text-white/90 transition cursor-pointer disabled:opacity-45"
+                                      >
+                                        <span>{card.suggested_prompt}</span>
+                                        <span aria-hidden="true">→</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        msg.text
+                      )}
                       {msg.role === 'assistant' && typeof msg.undoActionId === 'number' && (
                         <div className="mt-2 flex items-center justify-between gap-2">
                           <span className="text-[10.5px] text-white/60">
