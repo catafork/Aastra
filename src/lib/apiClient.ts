@@ -148,6 +148,7 @@ export interface AastraAnalystBrief {
   kind:
     | 'business_pulse'
     | 'inventory_summary'
+    | 'product_summary'
     | 'financial_summary'
     | 'loan_readiness'
     | 'supplier_research'
@@ -274,15 +275,28 @@ export interface UnmatchedBillItemDecision {
 
 export async function apiAastraConfirmAction(
   actionId: number,
-  options?: { unmatched_decisions?: UnmatchedBillItemDecision[] }
+  options?: {
+    unmatched_decisions?: UnmatchedBillItemDecision[];
+    bill_mode?: 'purchase' | 'sale';
+  }
 ): Promise<{
   status: string;
   hud_state: string;
   tts_text: string;
 }> {
   const init: RequestInit = { method: 'POST' };
+  const payload: {
+    unmatched_decisions?: UnmatchedBillItemDecision[];
+    bill_mode?: 'purchase' | 'sale';
+  } = {};
   if (options?.unmatched_decisions && options.unmatched_decisions.length > 0) {
-    init.body = JSON.stringify({ unmatched_decisions: options.unmatched_decisions });
+    payload.unmatched_decisions = options.unmatched_decisions;
+  }
+  if (options?.bill_mode) {
+    payload.bill_mode = options.bill_mode;
+  }
+  if (Object.keys(payload).length > 0) {
+    init.body = JSON.stringify(payload);
   }
   return apiRequest<{ status: string; hud_state: string; tts_text: string }>(
     `/api/aastra/api/actions/${actionId}/confirm`,
@@ -318,6 +332,7 @@ export interface AastraBillUploadResponse {
     vendor_name: string | null;
     bill_number: string | null;
     bill_date: string | null;
+    bill_type?: 'purchase' | 'sale';
     line_items: Array<{
       name: string;
       quantity: number;

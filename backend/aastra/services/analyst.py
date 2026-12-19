@@ -436,7 +436,7 @@ def build_inventory_brief(db_path: Path) -> AnalystBrief:
                 recommendation=(
                     f"Upsell {best_margin_row['name']} on regular customer orders to grow net profit faster."
                 ),
-                suggested_prompt="Give me business suggestions",
+                suggested_prompt=f"Analyze {best_margin_row['name']}",
             )
         )
 
@@ -534,7 +534,7 @@ def build_financial_brief(db_path: Path) -> AnalystBrief:
                 if loan.total_udharo_receivable > 0
                 else "Cash discipline is strong — keep recording sales as Paid by default."
             ),
-            suggested_prompt="Give me business suggestions",
+            suggested_prompt="Check my loan readiness",
         ),
     ]
 
@@ -598,7 +598,7 @@ def build_loan_readiness_brief(db_path: Path) -> AnalystBrief:
                 detail=action.description,
                 impact_label=impact_txt,
                 recommendation="Complete this step to raise your hygiene score and unlock higher credit.",
-                suggested_prompt=action.suggested_prompt or "Give me business suggestions",
+                suggested_prompt=action.suggested_prompt or "How is my profit and cash flow?",
             )
         )
 
@@ -724,7 +724,7 @@ def build_alerts_brief(alerts: list[AlertResponse]) -> AnalystBrief:
             cat = "restock"
             rec = "Compare supplier quotes and restock before hitting zero."
         elif alert.alert_type == "udharo_overdue":
-            prompt = "Give me business suggestions"
+            prompt = "How is my profit and cash flow?"
             cat = "udharo"
             rec = "Send a polite WhatsApp reminder to collect the open balance."
         else:
@@ -753,6 +753,200 @@ def build_alerts_brief(alerts: list[AlertResponse]) -> AnalystBrief:
     return AnalystBrief(
         kind="alerts_summary",
         title="Operational Alerts Brief",
+        headline=headline,
+        metrics=metrics,
+        insights=insights,
+    )
+
+
+def build_product_brief(db_path: Path, item_id: int) -> AnalystBrief:
+    """Build a proactive, number-backed Product Intelligence Brief for a single Inventory Item."""
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT id, sku, name, category, quantity, unit, reorder_threshold,
+                   unit_cost, selling_price, supplier_name
+            FROM inventory
+            WHERE id = ?
+            """,
+            (item_id,),
+        ).fetchone()
+        all_rows = conn.execute(
+            "SELECT unit_cost, selling_price FROM inventory WHERE selling_price > 0"
+        ).fetchall()
+        sale_rows = conn.execute(
+            "SELECT items_json, total_amount FROM transactions WHERE type = 'sale'"
+        ).fetchall()
+
+    assert row is not None
+    name = str(row["name"])
+    unit = str(row["unit"])
+    qty = float(row["quantity"])
+    threshold = float(row["reorder_threshold"])
+    unit_cost = float(row["unit_cost"])
+    selling_price = float(row["selling_price"])
+    supplier = str(row["supplier_name"])
+
+    margin = _margin_pct(unit_cost, selling_price)
+    unit_profit = round(max(0.0, selling_price - unit_cost), 2)
+    stock_cost_val = round(qty * unit_cost, 2)
+    stock_retail_val = round(qty * selling_price, 2)
+    embedded_profit = round(max(0.0, stock_retail_val - stock_cost_val), 2)
+    pct_of_threshold = int(round((qty / threshold) * 100)) if threshold > 0 else 100
+    is_low = qty <= threshold
+
+    avg_shop_margin = (
+        round(
+            sum(_margin_pct(float(r["unit_cost"]), float(r["selling_price"])) for r in all_rows)
+            / len(all_rows),
+            1,
+        )
+        if all_rows
+        else margin
+    )
+
+    units_sold = 0.0
+    revenue_generated = 0.0
+    order_count = 0
+    for s in sale_rows:
+        try:
+            entries = json.loads(str(s["items_json"]))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("name", "")).strip().lower() == name.lower():
+                l_qty = float(entry.get("quantity") or 0.0)
+                l_tot = float(entry.get("total") or 0.0)
+                if l_tot <= 0 and l_qty > 0:
+                    l_tot = round(l_qty * float(entry.get("unit_price") or selling_price), 2)
+                units_sold = round(units_sold + l_qty, 2)
+                revenue_generated = round(revenue_generated + l_tot, 2)
+                order_count += 1
+
+    metrics = [
+        AnalystMetric(
+            label="In Stock",
+            value=f"{format_qty(qty)} {unit}",
+            subtext=(
+                f"{pct_of_threshold}% of {format_qty(threshold)} {unit} safety stock"
+                if threshold > 0
+                else "No threshold set"
+            ),
+            tone="danger" if (qty <= 0 or (is_low and pct_of_threshold <= 35)) else ("warning" if is_low else "positive"),
+        ),
+        AnalystMetric(
+            label="Unit Margin",
+            value=f"{margin:.0f}%",
+            subtext=f"Sell {format_npr(selling_price)} · Cost {format_npr(unit_cost)}",
+            tone="positive" if margin >= avg_shop_margin else "neutral",
+        ),
+        AnalystMetric(
+            label="Sales Recorded",
+            value=format_npr(revenue_generated),
+            subtext=f"{format_qty(units_sold)} {unit} across {order_count} order{'s' if order_count != 1 else ''}",
+            tone="positive" if revenue_generated > 0 else "neutral",
+        ),
+        AnalystMetric(
+            label="Stock Value",
+            value=format_npr(stock_cost_val),
+            subtext=f"{format_npr(stock_retail_val)} retail (+{format_npr(embedded_profit)})",
+            tone="neutral",
+        ),
+    ]
+
+    insights: list[AnalystInsight] = []
+
+    if is_low:
+        reorder_qty = _recommended_reorder_qty(qty, threshold)
+        est_cost = round(reorder_qty * unit_cost, 2)
+        resale_profit = round(reorder_qty * unit_profit, 2)
+        insights.append(
+            AnalystInsight(
+                priority="critical" if (qty <= 0 or pct_of_threshold <= 35) else "high",
+                category="restock",
+                title=f"Immediate Restock Needed: {name}",
+                detail=(
+                    f"Only {format_qty(qty)} {unit} left vs {format_qty(threshold)} {unit} safety threshold. "
+                    f"Current supplier: {supplier}."
+                ),
+                impact_label=f"{format_npr(est_cost)} reorder cost",
+                recommendation=(
+                    f"Reorder {format_qty(reorder_qty)} {unit} now (~{format_npr(est_cost)}). "
+                    f"Selling that batch adds ~{format_npr(resale_profit)} gross profit."
+                ),
+                suggested_prompt=f"Compare supplier prices for {name}",
+            )
+        )
+    else:
+        insights.append(
+            AnalystInsight(
+                priority="opportunity",
+                category="inventory",
+                title=f"Healthy Stock Buffer: {name}",
+                detail=(
+                    f"{format_qty(qty)} {unit} on hand ({pct_of_threshold}% of {format_qty(threshold)} {unit} threshold), "
+                    f"holding {format_npr(stock_cost_val)} in working capital."
+                ),
+                impact_label=f"+{format_npr(embedded_profit)} retail upside",
+                recommendation=(
+                    f"No urgent reorder required — focus on selling current stock to unlock {format_npr(stock_retail_val)} cash."
+                ),
+                suggested_prompt=f"Compare supplier prices for {name}",
+            )
+        )
+
+    margin_delta = round(margin - avg_shop_margin, 1)
+    if margin_delta >= 2.0:
+        margin_rec = (
+            f"Beats your shop average margin ({avg_shop_margin:.0f}%) by +{margin_delta:.0f} pts — "
+            f"feature {name} with repeat buyers to lift overall profit."
+        )
+        m_priority: AnalystPriority = "opportunity"
+    elif margin_delta <= -2.0:
+        margin_rec = (
+            f"Trails your shop average margin ({avg_shop_margin:.0f}%) by {abs(margin_delta):.0f} pts — "
+            f"check alternative Nepal wholesale quotes to lower unit cost from {format_npr(unit_cost)}."
+        )
+        m_priority = "medium"
+    else:
+        margin_rec = (
+            f"Right in line with your {avg_shop_margin:.0f}% shop average margin — "
+            f"earns {format_npr(unit_profit)} profit per {unit}."
+        )
+        m_priority = "opportunity"
+
+    insights.append(
+        AnalystInsight(
+            priority=m_priority,
+            category="margin",
+            title=f"Pricing & Margin Analysis ({margin:.0f}%)",
+            detail=(
+                f"Unit cost {format_npr(unit_cost)} vs selling price {format_npr(selling_price)} "
+                f"yields {format_npr(unit_profit)} gross profit per {unit}."
+            ),
+            impact_label=f"{format_npr(unit_profit)} profit/{unit}",
+            recommendation=margin_rec,
+            suggested_prompt="How is my profit and cash flow?",
+        )
+    )
+
+    status_clause = (
+        f"It is currently LOW on stock ({pct_of_threshold}% of safety threshold) — restock recommended."
+        if is_low
+        else f"Stock is healthy ({pct_of_threshold}% of threshold) with {format_npr(embedded_profit)} embedded retail profit."
+    )
+    headline = (
+        f"{name}: {format_qty(qty)} {unit} in stock at {format_npr(selling_price)}/{unit} "
+        f"({margin:.0f}% gross margin). {status_clause}"
+    )
+
+    return AnalystBrief(
+        kind="product_summary",
+        title=f"Product Intelligence: {name}",
         headline=headline,
         metrics=metrics,
         insights=insights,

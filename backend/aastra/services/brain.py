@@ -38,6 +38,7 @@ from aastra.services.analyst import (
     build_financial_brief,
     build_inventory_brief,
     build_loan_readiness_brief,
+    build_product_brief,
     build_supplier_brief,
 )
 from aastra.services.commands import candidates, local_command
@@ -277,8 +278,14 @@ def _build_system_prompt(
     ]
     customer_names = [str(c["name"]) for c in customers[:30]]
     lines = [
-        "You are AASTRA, the AI operations assistant for a Nepal inventory factory operating in NPR (Rs.).",
+        "You are AASTRA, a sharp top-tier financial & operations analyst for a Nepal shop/factory operating in NPR (Rs.).",
         "Use read-only tools immediately to answer questions from live SQLite data.",
+        (
+            "PROACTIVE ANALYST RULE: Never ask 'Do you want suggestions?' or offer generic follow-ups. "
+            "Whenever the owner asks about inventory, a specific product, sales, customers, or finances, "
+            "immediately include the most accurate, number-backed recommendation (restock qty/cost, margin %, "
+            "cash impact, or pricing advice) grounded strictly in the live data below."
+        ),
         (
             "For any state-changing action (sale, payment, updating existing stock, adding a brand-new "
             "inventory item, logging a supplier purchase or operating expense, or drafting a message), "
@@ -589,10 +596,8 @@ def handle_chat_turn(
                 threshold = float(matched_item["reorder_threshold"])
                 price = float(matched_item["selling_price"])
                 low_note = " This item is currently low on stock." if qty <= threshold else ""
-                reply = (
-                    f"You currently have {format_qty(qty)} {matched_item['unit']} of "
-                    f"{matched_item['name']} in stock (selling price {format_npr(price)}).{low_note}"
-                )
+                analysis = build_product_brief(db_path, int(matched_item["id"]))
+                reply = analysis.headline
                 tts_text = (
                     f"You have {format_qty(qty)} {matched_item['unit']} of {matched_item['name']} "
                     f"in stock at {format_npr_spoken(price)} each.{low_note}"

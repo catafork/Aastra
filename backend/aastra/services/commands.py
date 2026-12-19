@@ -460,7 +460,11 @@ def local_command(
         re.IGNORECASE,
     ):
         return ToolDecision("get_financial_summary")
-    if re.search(r"\b(?:stock|how many|selling price|how much)\b", text, re.IGNORECASE):
+    if re.search(
+        r"\b(?:stock|how many|selling price|how much|analyze|analysis|about|margin|profit on|check|status of|summary of|details? (?:of|on|for)|how is)\b",
+        text,
+        re.IGNORECASE,
+    ):
         found = [
             i
             for i in items
@@ -470,7 +474,9 @@ def local_command(
             )
         ]
         if len(found) == 1 and not re.search(
-            r"\b(?:set|add|update|remove|change|increase|reduce|decrease)\b", text, re.IGNORECASE
+            r"\b(?:set|add|update|remove|change|increase|reduce|decrease|sold|sell|bought|buy|restock|compare|supplier|quote)\b",
+            text,
+            re.IGNORECASE,
         ):
             return ToolDecision("get_inventory", {"item_query": found[0]["sku"]})
     return None

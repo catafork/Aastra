@@ -8,7 +8,7 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import HTTPException
 
@@ -935,13 +935,17 @@ class AIClient:
         data_url = f"data:{mime};base64,{encoded}"
 
         prompt = (
-            "Extract all fields from this Nepal supplier paper bill image and return ONLY "
-            "a single valid JSON object with keys: vendor_name (string or null), "
+            "Extract all fields from this paper bill or receipt image and return ONLY "
+            "a single valid JSON object with keys: vendor_name (string or null — store, supplier, or customer name), "
             "bill_number (string or null), bill_date (YYYY-MM-DD string or null), "
+            "bill_type ('sale' if this is a customer sales receipt/bill of someone buying products, "
+            "or 'purchase' if it is a supplier/wholesale restock invoice), "
             "line_items (array of objects with name, quantity, unit_price, printed_line_total), "
             "printed_subtotal (number or null), tax (number, default 0), "
-            "printed_total (number or null). Do not recalculate math; report numbers exactly "
-            "as printed on the paper bill."
+            "printed_total (number or null). "
+            "IMPORTANT: If a retail receipt line shows only an item name and a single price with no explicit quantity "
+            "(for example 'WHOLE MILK 1 GALLON 3.99'), set quantity to 1, unit_price to that price, and printed_line_total to that price. "
+            "Do not recalculate wrong totals; report printed_subtotal and printed_total exactly as printed."
         )
 
         request_body = {
@@ -1042,6 +1046,16 @@ def _parse_extracted_bill_dict(parsed: dict[str, Any]) -> ExtractedBillData:
                 if "printed_line_total" in entry
                 else entry.get("line_total", entry.get("total"))
             )
+            # Retail receipts often omit explicit qty/unit_price for single-unit lines (only printing item + total).
+            # Preserve explicit negative values so validation still flags malformed negative lines.
+            if printed_line_total is not None and printed_line_total > 0:
+                if qty is None or qty == 0.0:
+                    qty = 1.0
+                if (unit_price is None or unit_price == 0.0) and qty > 0:
+                    unit_price = round(printed_line_total / qty, 2)
+            elif qty is None and unit_price is not None and unit_price > 0:
+                qty = 1.0
+
             line_items.append(
                 ExtractedBillLineItem(
                     name=str(entry.get("name") or "").strip(),
@@ -1051,11 +1065,14 @@ def _parse_extracted_bill_dict(parsed: dict[str, Any]) -> ExtractedBillData:
                 )
             )
 
+    raw_bill_type = str(parsed.get("bill_type") or "purchase").strip().lower()
+    bill_type: Literal["purchase", "sale"] = "sale" if raw_bill_type == "sale" else "purchase"
     tax_val = _to_optional_float(parsed.get("tax"))
     return ExtractedBillData(
         vendor_name=_to_optional_str(parsed.get("vendor_name")),
         bill_number=_to_optional_str(parsed.get("bill_number")),
         bill_date=_to_optional_str(parsed.get("bill_date")),
+        bill_type=bill_type,
         line_items=line_items,
         printed_subtotal=_to_optional_float(
             parsed.get("printed_subtotal")

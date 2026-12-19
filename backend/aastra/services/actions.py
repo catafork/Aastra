@@ -504,12 +504,16 @@ def _execute_record_bill(
     payload: dict[str, Any],
     now_iso: str,
     unmatched_decisions: list[dict[str, Any]] | None = None,
+    bill_mode: str | None = None,
 ) -> str:
     vendor_name = str(payload.get("vendor_name") or "Unknown Vendor").strip()
     raw_bill_number = payload.get("bill_number")
     bill_number = str(raw_bill_number).strip() if raw_bill_number else None
     raw_bill_date = payload.get("bill_date")
     bill_date = str(raw_bill_date).strip() if raw_bill_date else business_date()
+
+    raw_mode = str(bill_mode or payload.get("bill_type") or "purchase").strip().lower()
+    is_sale_bill = raw_mode == "sale"
 
     items = payload.get("items")
     items_list = [dict(i) for i in items if isinstance(i, dict)] if isinstance(items, list) else []
@@ -530,9 +534,9 @@ def _execute_record_bill(
     if total_amount <= 0:
         raise HTTPException(status_code=409, detail="Bill total must be positive.")
 
-    # Validate any unmatched item decisions before mutating anything.
+    # Validate any unmatched item decisions before mutating anything (applies in purchase mode).
     decisions_by_name: dict[str, dict[str, Any]] = {}
-    if unmatched_decisions:
+    if unmatched_decisions and not is_sale_bill:
         for dec in unmatched_decisions:
             if not isinstance(dec, dict):
                 continue
@@ -549,9 +553,10 @@ def _execute_record_bill(
                     )
             decisions_by_name[dec_name] = dec
 
-    # Apply Smart Split matched stock increments first and attach movements onto line items.
+    # Apply Smart Split matched stock updates (+delta for purchase, -delta for sale).
     matched_updates = payload.get("matched_stock_updates")
     updated_sku_count = 0
+    total_cogs = 0.0
     matched_by_name: dict[str, tuple[int, float]] = {}
     if isinstance(matched_updates, list):
         for upd in matched_updates:
@@ -562,37 +567,52 @@ def _execute_record_bill(
             if delta <= 0:
                 continue
             inv_row = conn.execute(
-                "SELECT id, quantity, name FROM inventory WHERE id = ?",
+                "SELECT id, quantity, name, unit_cost FROM inventory WHERE id = ?",
                 (inv_id,),
             ).fetchone()
             if inv_row is None:
                 raise HTTPException(status_code=409, detail="A matched item was removed. Please scan again.")
-            new_qty = round(float(inv_row["quantity"]) + delta, 2)
+            current_qty = float(inv_row["quantity"])
+            if is_sale_bill:
+                if current_qty < delta:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Insufficient stock for {inv_row['name']}: only {format_qty(current_qty)} "
+                            f"available, cannot deduct {format_qty(delta)}."
+                        ),
+                    )
+                new_qty = round(current_qty - delta, 2)
+                signed_delta = -delta
+                total_cogs = round(total_cogs + delta * float(inv_row["unit_cost"]), 2)
+            else:
+                new_qty = round(current_qty + delta, 2)
+                signed_delta = delta
             conn.execute(
                 "UPDATE inventory SET quantity = ?, updated_at = ? WHERE id = ?",
                 (new_qty, now_iso, inv_id),
             )
-            matched_by_name[str(inv_row["name"]).strip().lower()] = (inv_id, delta)
+            matched_by_name[str(inv_row["name"]).strip().lower()] = (inv_id, signed_delta)
             updated_sku_count += 1
 
     # Attach matched inventory_id/stock_delta onto the first matching bill line item.
     attached_matched_ids: set[int] = set()
     for line in items_list:
         line_key = str(line.get("name") or "").strip().lower()
-        for inv_name_key, (inv_id, delta) in matched_by_name.items():
+        for inv_name_key, (inv_id, signed_delta) in matched_by_name.items():
             if inv_id in attached_matched_ids:
                 continue
             if line_key == inv_name_key or inv_name_key in line_key or line_key in inv_name_key:
                 line["inventory_id"] = inv_id
-                line["stock_delta"] = delta
+                line["stock_delta"] = signed_delta
                 line["created_by_bill"] = False
                 attached_matched_ids.add(inv_id)
                 break
 
-    # Handle opted-in unmatched items -> Add to Stock (Expense Only creates no SKU).
+    # Handle opted-in unmatched items -> Add to Stock (purchase mode only; Expense Only creates no SKU).
     unmatched_items = payload.get("unmatched_items")
     added_sku_count = 0
-    if isinstance(unmatched_items, list) and decisions_by_name:
+    if not is_sale_bill and isinstance(unmatched_items, list) and decisions_by_name:
         for u_item in unmatched_items:
             if not isinstance(u_item, dict):
                 continue
@@ -667,7 +687,7 @@ def _execute_record_bill(
     audit_status = "corrected" if (had_discrepancies or resolves_flagged_id is not None) else "verified"
 
     updated_flagged = False
-    if resolves_flagged_id is not None:
+    if not is_sale_bill and resolves_flagged_id is not None:
         flagged_row = conn.execute(
             "SELECT id, bill_number, bill_date FROM transactions WHERE id = ? AND audit_status = 'flagged'",
             (int(resolves_flagged_id),),
@@ -710,36 +730,102 @@ def _execute_record_bill(
         updated_flagged = True
 
     if not updated_flagged:
-        tx_type = str(payload.get("transaction_type") or "purchase")
-        if tx_type not in ("purchase", "expense"):
-            tx_type = "purchase"
-        conn.execute(
-            """
-            INSERT INTO transactions (
-                type, vendor_or_customer, customer_id, payment_status,
-                paid_amount, udharo_amount, items_json, subtotal, tax,
-                total_amount, bill_number, bill_date, bill_image_path,
-                audit_status, audit_notes, created_at
-            ) VALUES (
-                ?, ?, NULL, 'paid', ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        if is_sale_bill:
+            party_name = vendor_name if vendor_name.lower() != "unknown vendor" else "Walk-in Customer"
+            cust_row = conn.execute(
+                "SELECT id, total_purchases, total_paid, udharo_balance FROM customers WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))",
+                (party_name,),
+            ).fetchone()
+            cust_id: int | None = None
+            if cust_row is not None:
+                cust_id = int(cust_row["id"])
+                conn.execute(
+                    "UPDATE customers SET total_purchases = ?, total_paid = ?, updated_at = ? WHERE id = ?",
+                    (
+                        round(float(cust_row["total_purchases"]) + total_amount, 2),
+                        round(float(cust_row["total_paid"]) + total_amount, 2),
+                        now_iso,
+                        cust_id,
+                    ),
+                )
+            tx_cursor = conn.execute(
+                """
+                INSERT INTO transactions (
+                    type, vendor_or_customer, customer_id, payment_status,
+                    paid_amount, udharo_amount, cost_of_goods_sold, items_json, subtotal, tax,
+                    total_amount, bill_number, bill_date, bill_image_path,
+                    audit_status, audit_notes, created_at
+                ) VALUES (
+                    'sale', ?, ?, 'paid', ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                (
+                    party_name,
+                    cust_id,
+                    total_amount,
+                    total_cogs,
+                    items_json,
+                    subtotal,
+                    tax,
+                    total_amount,
+                    bill_number,
+                    bill_date,
+                    bill_image_path,
+                    audit_status,
+                    audit_notes,
+                    now_iso,
+                ),
             )
-            """,
-            (
-                tx_type,
-                vendor_name,
-                total_amount,
-                items_json,
-                subtotal,
-                tax,
-                total_amount,
-                bill_number,
-                bill_date,
-                bill_image_path,
-                audit_status,
-                audit_notes,
-                now_iso,
-            ),
-        )
+            if cust_id is not None and cust_row is not None:
+                conn.execute(
+                    """
+                    INSERT INTO customer_ledger (
+                        customer_id, transaction_id, entry_type, items_json,
+                        total_amount, paid_amount, udharo_delta, balance_after, notes, created_at
+                    ) VALUES (?, ?, 'sale_paid', ?, ?, ?, 0.0, ?, ?, ?)
+                    """,
+                    (
+                        cust_id,
+                        int(tx_cursor.lastrowid or 0),
+                        items_json,
+                        total_amount,
+                        total_amount,
+                        float(cust_row["udharo_balance"]),
+                        f"Scanned sale bill {bill_number or ''}".strip(),
+                        now_iso,
+                    ),
+                )
+        else:
+            tx_type = str(payload.get("transaction_type") or "purchase")
+            if tx_type not in ("purchase", "expense"):
+                tx_type = "purchase"
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    type, vendor_or_customer, customer_id, payment_status,
+                    paid_amount, udharo_amount, items_json, subtotal, tax,
+                    total_amount, bill_number, bill_date, bill_image_path,
+                    audit_status, audit_notes, created_at
+                ) VALUES (
+                    ?, ?, NULL, 'paid', ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                (
+                    tx_type,
+                    vendor_name,
+                    total_amount,
+                    items_json,
+                    subtotal,
+                    tax,
+                    total_amount,
+                    bill_number,
+                    bill_date,
+                    bill_image_path,
+                    audit_status,
+                    audit_notes,
+                    now_iso,
+                ),
+            )
 
     # Resolve related bill_discrepancy alerts.
     resolved_alerts = 0
@@ -748,13 +834,15 @@ def _execute_record_bill(
     if updated_flagged and resolved_alerts == 0 and vendor_name:
         resolved_alerts += _resolve_bill_discrepancy_alerts(conn, vendor_name)
 
+    bill_label = "customer sale bill" if is_sale_bill else f"{audit_status} supplier bill"
     parts = [
-        f"Confirmed. Saved {audit_status} bill from {vendor_name} for {format_npr_spoken(total_amount)}"
+        f"Confirmed. Saved {bill_label} for {vendor_name} totaling {format_npr_spoken(total_amount)}"
     ]
     total_touched = updated_sku_count + added_sku_count
     if total_touched > 0:
+        verb = "deducted stock for" if is_sale_bill else "updated stock for"
         parts.append(
-            f"and updated stock for {total_touched} inventory "
+            f"and {verb} {total_touched} inventory "
             f"item{'s' if total_touched != 1 else ''}"
         )
     if resolved_alerts > 0:
@@ -769,6 +857,7 @@ def confirm_pending_action(
     db_path: Path,
     action_id: int,
     unmatched_decisions: list[dict[str, Any]] | None = None,
+    bill_mode: str | None = None,
 ) -> ActionResolutionResponse:
     """Execute a staged Pending Action atomically in 1 click and return fresh state."""
     now_iso = _utc_now_iso()
@@ -811,7 +900,13 @@ def confirm_pending_action(
         elif action_type == "send_message":
             spoken = _execute_send_message(conn, payload)
         elif action_type == "record_bill":
-            spoken = _execute_record_bill(conn, payload, now_iso, unmatched_decisions=unmatched_decisions)
+            spoken = _execute_record_bill(
+                conn,
+                payload,
+                now_iso,
+                unmatched_decisions=unmatched_decisions,
+                bill_mode=bill_mode,
+            )
         else:
             raise HTTPException(
                 status_code=409,

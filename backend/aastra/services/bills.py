@@ -393,6 +393,25 @@ _GENERIC_ITEM_TOKENS: frozenset[str] = frozenset(
         "bags",
         "bottle",
         "bottles",
+        "gallon",
+        "gallons",
+        "liter",
+        "liters",
+        "litre",
+        "litres",
+        "gram",
+        "grams",
+        "kilogram",
+        "kilograms",
+        "ounce",
+        "ounces",
+        "pound",
+        "pounds",
+        "count",
+        "can",
+        "cans",
+        "pkt",
+        "pkts",
         "delivery",
         "deposit",
         "crate",
@@ -408,12 +427,14 @@ _GENERIC_ITEM_TOKENS: frozenset[str] = frozenset(
     }
 )
 
+_SIZE_TOKEN_RE = re.compile(r"^\d+(?:ml|l|g|gm|kg|oz|lb|lbs|ct|pk|pcs)?$")
+
 
 def _significant_tokens(text: str) -> set[str]:
     return {
         tok
         for tok in re.findall(r"[a-z0-9]+", text.lower())
-        if len(tok) >= 3 and tok not in _GENERIC_ITEM_TOKENS
+        if len(tok) >= 3 and tok not in _GENERIC_ITEM_TOKENS and not _SIZE_TOKEN_RE.match(tok)
     }
 
 
@@ -598,6 +619,7 @@ def process_bill_upload(
         "vendor_name": display_vendor,
         "bill_number": bill_number,
         "bill_date": bill_date,
+        "bill_type": extracted.bill_type,
         "items": [
             {
                 "name": line.name,
@@ -624,6 +646,7 @@ def process_bill_upload(
         "vendor_name": display_vendor,
         "bill_number": bill_number,
         "bill_date": bill_date,
+        "bill_type": extracted.bill_type,
         "printed_total_npr": audit.printed_total,
         "corrected_total_npr": audit.computed_total,
         "discrepancy_count": len(math_or_field_errors),

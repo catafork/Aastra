@@ -367,6 +367,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             workspace.get(),
             action_id,
             unmatched_decisions=decisions,
+            bill_mode=body.bill_mode if body is not None else None,
         )
 
     @app.post(

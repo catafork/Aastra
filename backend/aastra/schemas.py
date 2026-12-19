@@ -466,6 +466,7 @@ AnalystTone = Literal["neutral", "positive", "warning", "danger"]
 AnalystBriefKind = Literal[
     "business_pulse",
     "inventory_summary",
+    "product_summary",
     "financial_summary",
     "loan_readiness",
     "supplier_research",
@@ -529,9 +530,10 @@ class UnmatchedBillItemDecision(BaseModel):
 
 
 class ConfirmActionRequest(BaseModel):
-    """Optional confirmation payload (e.g. unmatched paper bill item choices)."""
+    """Optional confirmation payload (e.g. unmatched paper bill item choices & bill mode)."""
 
     unmatched_decisions: list[UnmatchedBillItemDecision] = Field(default_factory=list)
+    bill_mode: Literal["purchase", "sale"] | None = None
 
 
 class DashboardStateSnapshot(BaseModel):
@@ -608,6 +610,7 @@ class ExtractedBillData(BaseModel):
     vendor_name: str | None = None
     bill_number: str | None = None
     bill_date: str | None = None
+    bill_type: Literal["purchase", "sale"] = "purchase"
     line_items: list[ExtractedBillLineItem] = Field(default_factory=list)
     printed_subtotal: float | None = None
     tax: float = 0.0

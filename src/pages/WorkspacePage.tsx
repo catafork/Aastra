@@ -133,6 +133,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
   const [aastraState, setAastraState] = useState<AastraLiveState | null>(null);
   const [aastraPending, setAastraPending] = useState<AastraPendingAction | null>(null);
   const [lastBillReport, setLastBillReport] = useState<AastraBillUploadResponse | null>(null);
+  const [billMode, setBillMode] = useState<'purchase' | 'sale'>('purchase');
   const [unmatchedDecisions, setUnmatchedDecisions] = useState<
     Record<string, { action: 'expense_only' | 'add_to_stock'; sellingPrice: string }>
   >({});
@@ -451,17 +452,18 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
   const handleConfirmAastraPending = async () => {
     if (!aastraPending) return;
     const isBillConfirm = aastraPending.action_type === 'record_bill' && lastBillReport !== null;
-    const decisions = isBillConfirm
-      ? lastBillReport.smart_split.unmatched_items.map((item) => {
-          const dec = unmatchedDecisions[item.name];
-          const action = dec?.action ?? 'expense_only';
-          return {
-            name: item.name,
-            action,
-            selling_price: action === 'add_to_stock' ? Number(dec?.sellingPrice ?? 0) : undefined,
-          };
-        })
-      : [];
+    const decisions =
+      isBillConfirm && billMode === 'purchase'
+        ? lastBillReport.smart_split.unmatched_items.map((item) => {
+            const dec = unmatchedDecisions[item.name];
+            const action = dec?.action ?? 'expense_only';
+            return {
+              name: item.name,
+              action,
+              selling_price: action === 'add_to_stock' ? Number(dec?.sellingPrice ?? 0) : undefined,
+            };
+          })
+        : [];
     const invalidItem = decisions.find(
       (d) => d.action === 'add_to_stock' && (!d.selling_price || d.selling_price <= 0)
     );
@@ -476,11 +478,17 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
     try {
       const res = await apiAastraConfirmAction(
         aastraPending.id,
-        decisions.length > 0 ? { unmatched_decisions: decisions } : undefined
+        isBillConfirm
+          ? {
+              bill_mode: billMode,
+              ...(decisions.length > 0 ? { unmatched_decisions: decisions } : {}),
+            }
+          : undefined
       );
       setAastraPending(null);
       setLastBillReport(null);
       setUnmatchedDecisions({});
+      setBillMode('purchase');
       setCommandResult((prev) =>
         prev
           ? { ...prev, assistantReply: res.tts_text, spokenText: res.tts_text }
@@ -543,6 +551,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
     try {
       const res = await apiAastraUploadBill(file);
       setLastBillReport(res);
+      setBillMode(res.extracted.bill_type === 'sale' ? 'sale' : 'purchase');
       const initialDecisions: Record<
         string,
         { action: 'expense_only' | 'add_to_stock'; sellingPrice: string }
@@ -2727,22 +2736,81 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                       )}
                       {lastBillReport && (
                         <>
+                          <div className="flex items-center justify-between gap-2 py-1 border-b border-[#e6ecf0]">
+                            <span className="text-[11px] font-medium text-[#526370]">Bill Type:</span>
+                            <div className="inline-flex rounded bg-[#f0f4f7] border border-[#d6dfe5] overflow-hidden">
+                              <button
+                                type="button"
+                                onClick={() => setBillMode('purchase')}
+                                className={`px-2 py-0.5 text-[10.5px] cursor-pointer ${
+                                  billMode === 'purchase'
+                                    ? 'bg-[#1c5e3a] text-white font-semibold'
+                                    : 'text-[#526370] hover:text-[#101b22]'
+                                }`}
+                              >
+                                Purchase (+Stock)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setBillMode('sale')}
+                                className={`px-2 py-0.5 text-[10.5px] cursor-pointer ${
+                                  billMode === 'sale'
+                                    ? 'bg-[#101b22] text-white font-semibold'
+                                    : 'text-[#526370] hover:text-[#101b22]'
+                                }`}
+                              >
+                                Customer Sale (-Stock)
+                              </button>
+                            </div>
+                          </div>
                           {lastBillReport.smart_split.matched_items.length > 0 && (
-                            <p className="text-[#1c5e3a]">
-                              Restocks:{' '}
+                            <p className={billMode === 'sale' ? 'text-[#9a4a12]' : 'text-[#1c5e3a]'}>
+                              {billMode === 'sale' ? 'Deducts from stock:' : 'Restocks:'}{' '}
                               {lastBillReport.smart_split.matched_items
                                 .map(
                                   (m) =>
-                                    `${m.inventory_name} (+${m.quantity_to_add} ${m.unit})`
+                                    `${m.inventory_name} (${billMode === 'sale' ? '-' : '+'}${m.quantity_to_add} ${m.unit})`
                                 )
                                 .join(', ')}
                             </p>
                           )}
-                          {lastBillReport.smart_split.unmatched_items.length > 0 && (
+                          {billMode === 'purchase' && lastBillReport.smart_split.unmatched_items.length > 0 && (
                             <div className="space-y-1.5 pt-1 border-t border-[#e6ecf0]">
-                              <p className="text-[11px] font-medium text-[#526370]">
-                                Unmatched items (choose per item):
-                              </p>
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="text-[11px] font-medium text-[#526370]">
+                                  Unmatched items ({lastBillReport.smart_split.unmatched_items.length}):
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const allAdded = lastBillReport.smart_split.unmatched_items.every(
+                                      (u) => unmatchedDecisions[u.name]?.action === 'add_to_stock'
+                                    );
+                                    const next: Record<
+                                      string,
+                                      { action: 'expense_only' | 'add_to_stock'; sellingPrice: string }
+                                    > = {};
+                                    for (const u of lastBillReport.smart_split.unmatched_items) {
+                                      const cur =
+                                        unmatchedDecisions[u.name] ??
+                                        defaultUnmatchedDecision(u.unit_price);
+                                      next[u.name] = {
+                                        ...cur,
+                                        action: allAdded ? 'expense_only' : 'add_to_stock',
+                                      };
+                                    }
+                                    setUnmatchedDecisions(next);
+                                  }}
+                                  className="text-[10.5px] font-semibold text-[#1c5e3a] hover:underline cursor-pointer"
+                                >
+                                  {lastBillReport.smart_split.unmatched_items.every(
+                                    (u) => unmatchedDecisions[u.name]?.action === 'add_to_stock'
+                                  )
+                                    ? 'Set All Expense Only'
+                                    : 'Add All to Stock'}
+                                </button>
+                              </div>
+                              <div className="max-h-48 overflow-y-auto space-y-1.5 pr-0.5">
                               {lastBillReport.smart_split.unmatched_items.map((u) => {
                                 const dec =
                                   unmatchedDecisions[u.name] ??
@@ -2815,6 +2883,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                                   </div>
                                 );
                               })}
+                              </div>
                             </div>
                           )}
                         </>
