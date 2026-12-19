@@ -707,6 +707,8 @@ async function fetchLiveAastraWorkspace(uid: string) {
       total_purchases: number;
       udharo_balance: number;
       notes: string;
+      party_type?: 'customer' | 'retailer';
+      is_favorite?: boolean;
       created_at: string;
     }>;
   };
@@ -715,19 +717,7 @@ async function fetchLiveAastraWorkspace(uid: string) {
   const loanData = loanRes.ok ? ((await loanRes.json()) as Record<string, unknown>) : null;
 
   const flatItems = invData.categories.flatMap((cat) => cat.items);
-  const inventory: InventoryRecord[] = flatItems.map((item) => ({
-    id: `aastra-inv-${item.id}`,
-    ownerId: uid,
-    sku: item.sku,
-    name: item.name,
-    category: item.category,
-    stock: item.quantity,
-    unitCost: item.unit_cost,
-    unit: item.unit,
-    reorderAt: item.reorder_threshold,
-    unitPrice: item.selling_price,
-    supplier: item.supplier_name,
-  }));
+  const inventory: InventoryRecord[] = flatItems.map((item) => mapBackendInventoryItem(uid, item));
 
   const mapTxCategory = (txType: string, auditNotes: string): string => {
     if (auditNotes.startsWith('[Sales Return]')) return 'Sales Return';
@@ -793,13 +783,13 @@ async function fetchLiveAastraWorkspace(uid: string) {
       id: `aastra-cust-${c.id}`,
       ownerId: uid,
       name: c.name,
-      role: 'Customer',
+      role: c.party_type === 'retailer' ? 'Retailer' : 'Customer',
       phone: c.phone,
       balance: c.udharo_balance,
       totalPaid: c.total_paid,
       totalPurchases: c.total_purchases,
       note: c.notes ? `${udharoLabel} · ${c.notes}` : udharoLabel,
-      isFavorite: localPref ? localPref.isFavorite : c.name.toLowerCase() === 'ramesh',
+      isFavorite: localPref ? localPref.isFavorite : Boolean(c.is_favorite),
       createdAt: c.created_at,
     };
   });
@@ -1237,6 +1227,35 @@ app.delete('/api/parties/:id', requireAuth, async (req: AuthedRequest, res: Resp
   res.json({ ok: true });
 });
 
+interface BackendInventoryItem {
+  id: number;
+  sku: string;
+  name: string;
+  category: string;
+  quantity: number;
+  unit_cost: number;
+  unit: string;
+  reorder_threshold: number;
+  selling_price: number;
+  supplier_name: string;
+}
+
+function mapBackendInventoryItem(uid: string, item: BackendInventoryItem): InventoryRecord {
+  return {
+    id: `aastra-inv-${item.id}`,
+    ownerId: uid,
+    sku: item.sku,
+    name: item.name,
+    category: item.category,
+    stock: item.quantity,
+    unit: item.unit,
+    unitCost: item.unit_cost,
+    reorderAt: item.reorder_threshold,
+    unitPrice: item.selling_price,
+    supplier: item.supplier_name,
+  };
+}
+
 // ============================================================================
 // INVENTORY CRUD (Writes directly to Python SQLite when AASTRA is connected)
 // ============================================================================
@@ -1261,7 +1280,7 @@ app.post('/api/inventory', requireAuth, async (req: AuthedRequest, res: Response
   const unitPrice = clampNumber(req.body?.unitPrice ?? 0, 0, 100_000_000);
 
   if (name.length < 2) {
-    res.status(400).json({ error: 'Enter a product name (at least 2 characters).' });
+    res.status(400).json({ error: 'Enter an item name (at least 2 characters).' });
     return;
   }
   if (stock === null || reorderAt === null || unitCost === null || unitPrice === null) {
@@ -1286,33 +1305,8 @@ app.post('/api/inventory', requireAuth, async (req: AuthedRequest, res: Response
       }),
     });
     if (upstream.ok) {
-      const created = (await upstream.json()) as {
-        id: number;
-        sku: string;
-        name: string;
-        category: string;
-        quantity: number;
-        unit_cost: number;
-        unit: string;
-        reorder_threshold: number;
-        selling_price: number;
-        supplier_name: string;
-      };
-      res.status(201).json({
-        item: {
-          id: `aastra-inv-${created.id}`,
-          ownerId: uid,
-          sku: created.sku,
-          name: created.name,
-          category: created.category,
-          stock: created.quantity,
-          unit: created.unit,
-          unitCost: created.unit_cost,
-          reorderAt: created.reorder_threshold,
-          unitPrice: created.selling_price,
-          supplier: created.supplier_name,
-        },
-      });
+      const created = (await upstream.json()) as BackendInventoryItem;
+      res.status(201).json({ item: mapBackendInventoryItem(uid, created) });
       return;
     }
     const failure = await upstream.json().catch(() => ({})) as {detail?: string};
@@ -1426,33 +1420,8 @@ app.patch('/api/inventory/:id', requireAuth, async (req: AuthedRequest, res: Res
         res.status(upstream.status).json({ error: err.detail || 'Could not update inventory item.' });
         return;
       }
-      const updated = (await upstream.json()) as {
-        id: number;
-        sku: string;
-        name: string;
-        category: string;
-        quantity: number;
-        unit_cost: number;
-        unit: string;
-        reorder_threshold: number;
-        selling_price: number;
-        supplier_name: string;
-      };
-      res.json({
-        item: {
-          id,
-          ownerId: uid,
-          sku: updated.sku,
-          name: updated.name,
-          category: updated.category,
-          stock: updated.quantity,
-          unit: updated.unit,
-          unitCost: updated.unit_cost,
-          reorderAt: updated.reorder_threshold,
-          unitPrice: updated.selling_price,
-          supplier: updated.supplier_name,
-        },
-      });
+      const updated = (await upstream.json()) as BackendInventoryItem;
+      res.json({ item: mapBackendInventoryItem(uid, updated) });
       return;
     } catch {
       res.status(502).json({ error: 'AASTRA backend is unreachable.' });

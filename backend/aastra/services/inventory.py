@@ -28,15 +28,29 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _normalize_sku(raw_sku: str) -> str:
+    return re.sub(r"[^A-Z0-9_-]", "", raw_sku.strip().upper().replace(" ", "-"))[:32]
+
+
 def _generate_unique_sku(conn: sqlite3.Connection, raw_sku: str, name: str) -> str:
-    base = re.sub(r"[^A-Z0-9_-]", "", raw_sku.strip().upper().replace(" ", "-"))[:32]
-    if len(base) < 2:
-        prefix = re.sub(r"[^A-Z0-9]", "", name.upper())[:4] or "ITEM"
-        base = f"SKU-{prefix}-{secrets.token_hex(2).upper()}"
-    if raw_sku.strip() and conn.execute(
-        "SELECT 1 FROM inventory WHERE LOWER(TRIM(sku)) = LOWER(?)", (base,)
-    ).fetchone():
-        raise HTTPException(status_code=409, detail=f"SKU '{base}' already exists.")
+    if raw_sku.strip():
+        explicit = _normalize_sku(raw_sku)
+        if len(explicit) < 2:
+            raise HTTPException(
+                status_code=422,
+                detail="SKU must be 2 to 32 letters, numbers, dashes, or underscores.",
+            )
+        if conn.execute(
+            "SELECT 1 FROM inventory WHERE LOWER(TRIM(sku)) = LOWER(?)", (explicit,)
+        ).fetchone():
+            raise HTTPException(
+                status_code=409,
+                detail=f"SKU '{explicit}' already exists. Use a different SKU or edit the existing item.",
+            )
+        return explicit
+
+    prefix = re.sub(r"[^A-Z0-9]", "", name.upper())[:4] or "ITEM"
+    base = f"SKU-{prefix}-{secrets.token_hex(2).upper()}"
     candidate = base
     suffix = 1
     while conn.execute(
@@ -47,79 +61,92 @@ def _generate_unique_sku(conn: sqlite3.Connection, raw_sku: str, name: str) -> s
     return candidate
 
 
+def insert_inventory_item_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    name: str,
+    raw_sku: str,
+    category: str,
+    quantity: float,
+    unit: str,
+    reorder_threshold: float,
+    unit_cost: float,
+    selling_price: float,
+    supplier_name: str,
+    supplier_contact: str,
+    now_iso: str,
+) -> sqlite3.Row:
+    """Insert a unique Inventory Item inside an active SQLite transaction."""
+    clean_name = " ".join(name.split())
+    if conn.execute(
+        "SELECT 1 FROM inventory WHERE LOWER(TRIM(name)) = LOWER(?)",
+        (clean_name,),
+    ).fetchone():
+        raise HTTPException(
+            status_code=409,
+            detail=f"An inventory item named '{clean_name}' already exists. Edit its stock instead.",
+        )
+
+    sku = _generate_unique_sku(conn, raw_sku, clean_name)
+    try:
+        cursor = conn.execute(
+            """
+            INSERT INTO inventory (
+                sku, name, category, quantity, unit, reorder_threshold,
+                unit_cost, selling_price, supplier_name, supplier_contact, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sku,
+                clean_name,
+                category.strip() or "General",
+                round(quantity, 2),
+                unit.strip() or "units",
+                round(reorder_threshold, 2),
+                round(unit_cost, 2),
+                round(selling_price, 2),
+                supplier_name.strip() or "Local Supplier",
+                supplier_contact.strip(),
+                now_iso,
+            ),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="That inventory item name or SKU already exists. Edit the existing item instead.",
+        ) from exc
+    assert cursor.lastrowid is not None
+    row = conn.execute(
+        "SELECT * FROM inventory WHERE id = ?", (int(cursor.lastrowid),)
+    ).fetchone()
+    assert row is not None
+    return row
+
+
 def create_inventory_item(
     db_path: Path, req: InventoryCreateRequest
 ) -> InventoryItemResponse:
     """Create a new Inventory Item directly in SQLite and refresh alerts."""
     now_iso = _utc_now_iso()
-    name = " ".join(req.name.split())
-    category = req.category.strip() or "General"
-    unit = req.unit.strip() or "units"
-    supplier_name = req.supplier_name.strip() or "Local Supplier"
-    supplier_contact = req.supplier_contact.strip()
-    selling_price = round(float(req.selling_price), 2)
-    unit_cost = (
-        round(float(req.unit_cost), 2)
-        if req.unit_cost is not None
-        else 0.0
-    )
-    quantity = round(float(req.quantity), 2)
-    reorder_threshold = round(float(req.reorder_threshold), 2)
+    unit_cost = round(float(req.unit_cost), 2) if req.unit_cost is not None else 0.0
 
     with db_session(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        if conn.execute(
-            "SELECT 1 FROM inventory WHERE LOWER(TRIM(name)) = LOWER(?)",
-            (name,),
-        ).fetchone():
-            raise HTTPException(
-                status_code=409,
-                detail=f"An inventory item named '{name}' already exists. Edit its stock instead.",
-            )
-        cleaned_raw_sku = re.sub(r"[^A-Z0-9_-]", "", req.sku.strip().upper().replace(" ", "-"))[:32]
-        if cleaned_raw_sku and conn.execute(
-            "SELECT 1 FROM inventory WHERE LOWER(TRIM(sku)) = LOWER(?)",
-            (cleaned_raw_sku,),
-        ).fetchone():
-            raise HTTPException(
-                status_code=409,
-                detail=f"SKU '{cleaned_raw_sku}' already exists. Use a different SKU or edit the existing item.",
-            )
-
-        sku = _generate_unique_sku(conn, req.sku, name)
-        try:
-            cursor = conn.execute(
-                """
-                INSERT INTO inventory (
-                    sku, name, category, quantity, unit, reorder_threshold,
-                    unit_cost, selling_price, supplier_name, supplier_contact, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    sku,
-                    name,
-                    category,
-                    quantity,
-                    unit,
-                    reorder_threshold,
-                    unit_cost,
-                    selling_price,
-                    supplier_name,
-                    supplier_contact,
-                    now_iso,
-                ),
-            )
-        except sqlite3.IntegrityError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail="That inventory item name or SKU already exists. Edit the existing item instead.",
-            ) from exc
-        assert cursor.lastrowid is not None
+        row = insert_inventory_item_in_tx(
+            conn,
+            name=req.name,
+            raw_sku=req.sku,
+            category=req.category,
+            quantity=float(req.quantity),
+            unit=req.unit,
+            reorder_threshold=float(req.reorder_threshold),
+            unit_cost=unit_cost,
+            selling_price=float(req.selling_price),
+            supplier_name=req.supplier_name,
+            supplier_contact=req.supplier_contact,
+            now_iso=now_iso,
+        )
         sync_operational_alerts(conn)
-        row = conn.execute(
-            "SELECT * FROM inventory WHERE id = ?", (int(cursor.lastrowid),)
-        ).fetchone()
-        assert row is not None
         return row_to_inventory_item(row)
 
 
@@ -151,11 +178,11 @@ def update_inventory_item(
             )
 
         if req.sku is not None:
-            sku = re.sub(r"[^A-Z0-9_-]", "", req.sku.strip().upper().replace(" ", "-"))[:32]
+            sku = _normalize_sku(req.sku)
             if len(sku) < 2:
                 raise HTTPException(
                     status_code=422,
-                    detail="SKU must contain at least 2 letters, numbers, dashes, or underscores.",
+                    detail="SKU must be 2 to 32 letters, numbers, dashes, or underscores.",
                 )
             if conn.execute(
                 "SELECT 1 FROM inventory WHERE LOWER(TRIM(sku)) = LOWER(?) AND id != ?",

@@ -124,7 +124,7 @@ SEED_CUSTOMERS: tuple[dict[str, Any], ...] = (
         "udharo_balance": 1450.0,
         "total_purchases": 1450.0,
         "total_paid": 0.0,
-        "notes": "Small explicit credit balance on cooking oil order.",
+        "notes": "Small explicit Udharo balance on cooking oil order.",
         "party_type": "customer",
         "is_favorite": 0,
         "created_at": "2026-12-03T09:00:00Z",
@@ -384,7 +384,7 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
             "paid_amount": 0.0,
             "udharo_delta": 1450.0,
             "balance_after": 1450.0,
-            "notes": "Credit balance due on cooking oil order.",
+            "notes": "Udharo balance due on cooking oil order.",
             "created_at": "2026-12-12T14:00:00Z",
         },
     ]
@@ -433,7 +433,7 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
             "severity": "warning",
             "alert_type": "udharo_overdue",
             "message": (
-                "Credit balance due: Sita Kirana Store owes Rs. 1,450 from December 12, 2026."
+                "Unpaid Udharo balance: Sita Kirana Store owes Rs. 1,450 from December 12, 2026."
             ),
             "is_resolved": 0,
             "created_at": "2026-12-15T10:05:00Z",

@@ -24,7 +24,7 @@ from aastra.schemas import (
 )
 from aastra.services.alerts import get_active_alerts, sync_operational_alerts
 from aastra.services.customers import get_customers_space
-from aastra.services.inventory import get_inventory_space
+from aastra.services.inventory import get_inventory_space, insert_inventory_item_in_tx
 from aastra.services.messages import send_message_in_tx
 
 
@@ -380,10 +380,10 @@ def _execute_update_stock(
         supplier_name = str(payload.get("supplier_name") or "Local Supplier").strip() or "Local Supplier"
         supplier_contact = str(payload.get("supplier_contact") or "").strip()
 
-        if not sku or not name:
+        if not name:
             raise HTTPException(
                 status_code=409,
-                detail="New inventory item is missing a valid SKU or name.",
+                detail="New inventory item is missing a valid name.",
             )
         _validate_non_negative_inventory_fields(
             label=name,
@@ -392,34 +392,19 @@ def _execute_update_stock(
             selling_price=selling_price,
             reorder_threshold=reorder_threshold,
         )
-        if conn.execute(
-            "SELECT 1 FROM inventory WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) OR LOWER(sku) = LOWER(?)",
-            (name, sku),
-        ).fetchone():
-            raise HTTPException(
-                status_code=409,
-                detail=f"Inventory item '{name}' or SKU '{sku}' already exists.",
-            )
-        conn.execute(
-            """
-            INSERT INTO inventory (
-                sku, name, category, quantity, unit, reorder_threshold,
-                unit_cost, selling_price, supplier_name, supplier_contact, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                sku,
-                name,
-                category,
-                qty,
-                unit,
-                reorder_threshold,
-                unit_cost,
-                selling_price,
-                supplier_name,
-                supplier_contact,
-                now_iso,
-            ),
+        insert_inventory_item_in_tx(
+            conn,
+            name=name,
+            raw_sku=sku,
+            category=category,
+            quantity=qty,
+            unit=unit,
+            reorder_threshold=reorder_threshold,
+            unit_cost=unit_cost,
+            selling_price=selling_price,
+            supplier_name=supplier_name,
+            supplier_contact=supplier_contact,
+            now_iso=now_iso,
         )
         return (
             f"Confirmed. Added new inventory item {name} with {format_qty(qty)} {unit} to stock."

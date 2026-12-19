@@ -693,8 +693,6 @@ def handle_chat_turn(
                     sku = f"NEW-{prefix}-{secrets.token_hex(2).upper()}"
 
                 new_item_entry = {
-                    "row_number": 1,
-                    "action": "NEW_ITEM",
                     "sku": sku,
                     "name": raw_name,
                     "category": category,
@@ -718,7 +716,6 @@ def handle_chat_turn(
                     "unit": unit,
                     "selling_price_npr": selling_price,
                     "category": category,
-                    "new_items": [new_item_entry],
                 }
                 pending_action = stage_pending_action(
                     db_path,

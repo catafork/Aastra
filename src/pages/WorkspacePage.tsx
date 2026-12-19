@@ -697,43 +697,99 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
     }
   };
 
+  const validateInventoryFields = (
+    input: {
+      name: string;
+      sku: string;
+      category: string;
+      unit: string;
+      stock: string;
+      unitCost: string;
+      unitPrice: string;
+      reorderAt: string;
+    },
+    options: { requireSku: boolean; requirePositivePrice: boolean }
+  ):
+    | {
+        ok: true;
+        values: {
+          name: string;
+          sku: string;
+          category: string;
+          unit: string;
+          stock: number;
+          unitCost: number;
+          unitPrice: number;
+          reorderAt: number;
+        };
+      }
+    | { ok: false; error: string } => {
+    const name = input.name.trim().replace(/\s+/g, ' ');
+    const sku = input.sku.trim();
+    const category = input.category.trim();
+    const unit = input.unit.trim();
+    const stock = Number(input.stock);
+    const unitCost = Number(input.unitCost);
+    const unitPrice = Number(input.unitPrice);
+    const reorderAt = Number(input.reorderAt);
+
+    if (name.length < 2) {
+      return { ok: false, error: 'Enter an item name (at least 2 characters).' };
+    }
+    if (options.requireSku && sku.length < 2) {
+      return { ok: false, error: 'SKU must be at least 2 characters.' };
+    }
+    if (!category) {
+      return { ok: false, error: 'Category cannot be blank.' };
+    }
+    if (!unit) {
+      return { ok: false, error: 'Unit cannot be blank (e.g. packet, Gallon, piece, kg, liter).' };
+    }
+    if (input.stock.trim() === '' || !Number.isFinite(stock) || stock < 0) {
+      return { ok: false, error: 'Quantity must be a non-negative number.' };
+    }
+    if (input.unitCost.trim() === '' || !Number.isFinite(unitCost) || unitCost < 0) {
+      return { ok: false, error: 'Unit cost must be a non-negative number in Rs.' };
+    }
+    if (
+      input.unitPrice.trim() === '' ||
+      !Number.isFinite(unitPrice) ||
+      (options.requirePositivePrice ? unitPrice <= 0 : unitPrice < 0)
+    ) {
+      return {
+        ok: false,
+        error: options.requirePositivePrice
+          ? 'Enter a selling price greater than Rs. 0.'
+          : 'Selling price must be a non-negative number in Rs.',
+      };
+    }
+    if (input.reorderAt.trim() === '' || !Number.isFinite(reorderAt) || reorderAt < 0) {
+      return { ok: false, error: 'Reorder threshold must be a non-negative number.' };
+    }
+    return {
+      ok: true,
+      values: { name, sku, category, unit, stock, unitCost, unitPrice, reorderAt },
+    };
+  };
+
   const handleAddInventory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
-    const trimmedName = newItemName.trim().replace(/\s+/g, ' ');
-    const trimmedCategory = newItemCategory.trim();
-    const trimmedUnit = newItemUnit.trim();
-    const parsedStock = Number(newItemStock);
-    const parsedCost = Number(newItemCost);
-    const parsedPrice = Number(newItemPrice);
-    const parsedReorder = Number(newItemReorder);
-
-    if (trimmedName.length < 2) {
-      setError('Enter an item name (at least 2 characters).');
-      return;
-    }
-    if (!trimmedCategory) {
-      setError('Enter a category for the item.');
-      return;
-    }
-    if (!trimmedUnit) {
-      setError('Enter a unit (e.g. packet, Gallon, piece, kg, liter).');
-      return;
-    }
-    if (newItemStock.trim() === '' || !Number.isFinite(parsedStock) || parsedStock < 0) {
-      setError('Enter a valid non-negative stock quantity.');
-      return;
-    }
-    if (newItemCost.trim() === '' || !Number.isFinite(parsedCost) || parsedCost < 0) {
-      setError('Enter a valid non-negative unit cost in Rs.');
-      return;
-    }
-    if (newItemPrice.trim() === '' || !Number.isFinite(parsedPrice) || parsedPrice <= 0) {
-      setError('Enter a selling price greater than Rs. 0.');
-      return;
-    }
-    if (newItemReorder.trim() === '' || !Number.isFinite(parsedReorder) || parsedReorder < 0) {
-      setError('Enter a valid non-negative reorder threshold.');
+    const validation = validateInventoryFields(
+      {
+        name: newItemName,
+        sku: newItemSku,
+        category: newItemCategory,
+        unit: newItemUnit,
+        stock: newItemStock,
+        unitCost: newItemCost,
+        unitPrice: newItemPrice,
+        reorderAt: newItemReorder,
+      },
+      { requireSku: false, requirePositivePrice: true }
+    );
+    if (!validation.ok) {
+      setError(validation.error);
       return;
     }
 
@@ -741,14 +797,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
     setError(null);
     try {
       const created = await apiAddInventoryItem({
-        name: trimmedName,
-        sku: newItemSku.trim(),
-        category: trimmedCategory,
-        unit: trimmedUnit,
-        unitCost: parsedCost,
-        stock: parsedStock,
-        reorderAt: parsedReorder,
-        unitPrice: parsedPrice,
+        ...validation.values,
         supplier: newItemSupplier.trim() || 'Local Supplier',
       });
       setNewItemCost('');
@@ -758,7 +807,9 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
       setNewItemPrice('');
       setNewItemReorder('5');
       setNewItemSupplier('');
-      showNotice(`Added "${created.name}" (${created.stock} ${created.unit || trimmedUnit}) to stock.`);
+      showNotice(
+        `Added "${created.name}" (${created.stock} ${created.unit || validation.values.unit}) to stock.`
+      );
       await loadAll(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not add item.');
@@ -789,61 +840,19 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
 
   const handleSaveInlineInventory = async (itemId: string) => {
     if (!user || busy) return;
-    const trimmedName = editItemForm.name.trim().replace(/\s+/g, ' ');
-    const trimmedSku = editItemForm.sku.trim();
-    const trimmedCategory = editItemForm.category.trim();
-    const trimmedUnit = editItemForm.unit.trim();
-    const parsedStock = Number(editItemForm.stock);
-    const parsedCost = Number(editItemForm.unitCost);
-    const parsedPrice = Number(editItemForm.unitPrice);
-    const parsedReorder = Number(editItemForm.reorderAt);
-
-    if (trimmedName.length < 2) {
-      setError('Item name must be at least 2 characters.');
-      return;
-    }
-    if (trimmedSku.length < 2) {
-      setError('SKU must be at least 2 characters.');
-      return;
-    }
-    if (!trimmedCategory) {
-      setError('Category cannot be blank.');
-      return;
-    }
-    if (!trimmedUnit) {
-      setError('Unit cannot be blank.');
-      return;
-    }
-    if (!Number.isFinite(parsedStock) || parsedStock < 0) {
-      setError('Quantity must be a non-negative number.');
-      return;
-    }
-    if (!Number.isFinite(parsedCost) || parsedCost < 0) {
-      setError('Unit cost must be a non-negative number.');
-      return;
-    }
-    if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
-      setError('Selling price must be a non-negative number.');
-      return;
-    }
-    if (!Number.isFinite(parsedReorder) || parsedReorder < 0) {
-      setError('Reorder threshold must be a non-negative number.');
+    const validation = validateInventoryFields(editItemForm, {
+      requireSku: true,
+      requirePositivePrice: false,
+    });
+    if (!validation.ok) {
+      setError(validation.error);
       return;
     }
 
     setBusy(true);
     setError(null);
     try {
-      const updated = await apiUpdateInventoryItem(itemId, {
-        name: trimmedName,
-        sku: trimmedSku,
-        category: trimmedCategory,
-        unit: trimmedUnit,
-        unitCost: parsedCost,
-        unitPrice: parsedPrice,
-        stock: parsedStock,
-        reorderAt: parsedReorder,
-      });
+      const updated = await apiUpdateInventoryItem(itemId, validation.values);
       setEditingItemId(null);
       showNotice(`Saved changes to "${updated.name}".`);
       await loadAll(true);

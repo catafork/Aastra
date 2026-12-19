@@ -896,14 +896,14 @@ export function matchVoiceIntent(
   }
 
   const fallback =
-    'Try saying: "Aastra Ram bought 3 packets of biscuits from us", "Aastra paid 2400 for electricity bill", "Aastra mark Ram as favorite", or open the Commands tab for every phrase.';
+    'Try saying: "Aastra Ram bought 3 packets of biscuits from us", "Aastra paid 2400 for electricity bill", or "Aastra mark Ram as favorite".';
   return {
     intent: 'unknown',
     userPrompt: prompt,
     cleanedPrompt: cleaned,
     wakeWordDetected,
     assistantReply: fallback,
-    spokenText: 'Check the Commands tab for phrases I understand, or try saying Ram bought 3 packets of biscuits from us.',
+    spokenText: 'Try saying Ram bought 3 packets of biscuits from us, or paid 2400 for electricity bill.',
     pendingAction: null,
     dataHighlight: null,
   };

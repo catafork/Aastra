@@ -164,8 +164,16 @@ def test_full_create_and_inline_edit_persists_all_fields_and_preserves_uniquenes
 
 
 def test_invalid_inventory_inputs_are_rejected_with_422(client: TestClient) -> None:
-    # Blank name on create
+    # Blank name and malformed short/punctuation SKU on create
     assert client.post("/api/inventory", json={"name": "   ", "quantity": 5}).status_code == 422
+    assert (
+        client.post("/api/inventory", json={"name": "Short SKU Item", "sku": "a"}).status_code
+        == 422
+    )
+    assert (
+        client.post("/api/inventory", json={"name": "Bad SKU Item", "sku": "!!!"}).status_code
+        == 422
+    )
     # Negative quantity / cost / price / reorder threshold on create
     assert (
         client.post("/api/inventory", json={"name": "Bad Qty", "quantity": -1}).status_code == 422

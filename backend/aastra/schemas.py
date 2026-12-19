@@ -119,11 +119,22 @@ class InventoryCreateRequest(BaseModel):
             raise ValueError("Item name must be at least 2 characters.")
         return cleaned
 
+    @field_validator("sku")
+    @classmethod
+    def _validate_create_sku(cls, value: str) -> str:
+        if not value or not value.strip():
+            return ""
+        cleaned = value.strip().upper().replace(" ", "-")
+        alnum = "".join(ch for ch in cleaned if ch.isalnum() or ch in ("_", "-"))
+        if len(alnum) < 2 or len(alnum) > 32 or alnum != cleaned:
+            raise ValueError("SKU must be 2 to 32 letters, numbers, dashes, or underscores.")
+        return alnum
+
 
 class InventoryUpdateRequest(BaseModel):
     """Manual update payload for an existing Inventory Item."""
 
-    name: str | None = None
+    name: str | None = Field(default=None, max_length=120)
     sku: str | None = None
     category: str | None = None
     expected_quantity: float | None = None
@@ -151,9 +162,10 @@ class InventoryUpdateRequest(BaseModel):
         if value is None:
             return None
         cleaned = value.strip().upper().replace(" ", "-")
-        if len(cleaned) < 2 or len(cleaned) > 32:
-            raise ValueError("SKU must be 2 to 32 characters.")
-        return cleaned
+        alnum = "".join(ch for ch in cleaned if ch.isalnum() or ch in ("_", "-"))
+        if len(alnum) < 2 or len(alnum) > 32 or alnum != cleaned:
+            raise ValueError("SKU must be 2 to 32 letters, numbers, dashes, or underscores.")
+        return alnum
 
     @field_validator("unit", "category")
     @classmethod
