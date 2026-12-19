@@ -23,7 +23,7 @@ from aastra.services.actions import stage_pending_action
 from aastra.services.ai_client import AIClient
 from aastra.services.alerts import get_active_alerts
 from aastra.services.customers import get_customers_space
-from aastra.services.finance import get_loan_readiness_report
+from aastra.services.finance import compute_pnl_totals, get_loan_readiness_report
 from aastra.services.inventory import get_inventory_space
 from aastra.services.suggestions import format_pulse_for_prompt, get_business_pulse
 from aastra.services.suppliers import research_nepal_suppliers
@@ -407,12 +407,7 @@ def handle_chat_turn(
     elif tool_name == "get_financial_summary":
         with db_session(db_path) as conn:
             tx_rows = conn.execute("SELECT type, total_amount FROM transactions").fetchall()
-        revenue = round(sum(float(r["total_amount"]) for r in tx_rows if r["type"] == "sale"), 2)
-        expenses = round(
-            sum(float(r["total_amount"]) for r in tx_rows if r["type"] in ("purchase", "expense")),
-            2,
-        )
-        net_profit = round(revenue - expenses, 2)
+        revenue, expenses, net_profit = compute_pnl_totals(tx_rows)
         reply = (
             f"Confirmed sales revenue is {format_npr(revenue)}, expenses are {format_npr(expenses)}, "
             f"and net profit is {format_npr(net_profit)}."
