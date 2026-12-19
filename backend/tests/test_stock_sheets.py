@@ -327,6 +327,7 @@ def test_nepal_lakh_commas_units_column_slash_unit_and_sku_mismatch(client: Test
         b',Bulk Sugar Sack,"1,00,000",packs,"Rs. 1,25,000","NPR 1,40,000.50"\n'
         b",Masala Box,10 pcs/box,,Rs. 500,Rs. 650\n"
         b"BEV-001,Lays Classic Salted Box,20,packs,Rs. 95,Rs. 120\n"
+        b"BEV-001,Sprite 2L,30,bottles,Rs. 150,Rs. 180\n"
     )
     resp = client.post(
         "/api/inventory/upload-sheet",
@@ -338,7 +339,7 @@ def test_nepal_lakh_commas_units_column_slash_unit_and_sku_mismatch(client: Test
     assert body["detected_headers"]["quantity"] == "Stock"
     assert body["detected_headers"]["unit"] == "Units"
     assert body["summary"]["new_item_count"] == 2
-    assert body["summary"]["flagged_count"] == 1
+    assert body["summary"]["flagged_count"] == 2
 
     new_by_name = {item["name"]: item for item in body["new_items"]}
     assert new_by_name["Bulk Sugar Sack"]["quantity"] == 100000.0
@@ -349,8 +350,8 @@ def test_nepal_lakh_commas_units_column_slash_unit_and_sku_mismatch(client: Test
     assert new_by_name["Masala Box"]["quantity"] == 10.0
     assert new_by_name["Masala Box"]["unit"] == "pcs/box"
 
-    flagged = body["flagged_rows"][0]
-    assert flagged["row_number"] == 4
-    assert "sku_name_mismatch" in flagged["issue_types"]
+    flagged_by_row = {row["row_number"]: row for row in body["flagged_rows"]}
+    assert "sku_name_mismatch" in flagged_by_row[4]["issue_types"]
+    assert "sku_name_mismatch" in flagged_by_row[5]["issue_types"]
 
 

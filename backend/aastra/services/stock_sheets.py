@@ -10,7 +10,7 @@ import sqlite3
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import HTTPException
 
@@ -369,11 +369,14 @@ def _parse_xlsx_rows(file_bytes: bytes) -> list[tuple[int, list[str]]]:
     return rows
 
 
-def _parse_quantity_and_unit(raw: str) -> tuple[float | None, str | None, str | None]:
+QtyParseError = Literal["missing", "invalid", "negative"]
+OptionalNumParseError = Literal["empty", "invalid", "negative"]
+
+
+def _parse_quantity_and_unit(raw: str) -> tuple[float | None, str | None, QtyParseError | None]:
     """Parse quantity strings like '50 pcs', '1,200', '-5 packs'.
 
     Returns (quantity_or_none, extracted_unit_or_none, error_kind_or_none).
-    error_kind is one of: 'missing', 'invalid', 'negative', or None.
     """
     cleaned = _clean_text(raw)
     if not cleaned:
@@ -399,11 +402,10 @@ def _parse_quantity_and_unit(raw: str) -> tuple[float | None, str | None, str | 
     return round(qty, 2), unit, None
 
 
-def _parse_currency_value(raw: str) -> tuple[float | None, str | None]:
+def _parse_currency_value(raw: str) -> tuple[float | None, OptionalNumParseError | None]:
     """Parse NPR currency strings like 'Rs. 120', 'NPR 1,250.50', '95/-'.
 
     Returns (value_or_none, error_kind_or_none).
-    error_kind is one of: 'empty', 'invalid', 'negative', or None.
     """
     cleaned = _clean_text(raw)
     if not cleaned:
@@ -426,7 +428,7 @@ def _parse_currency_value(raw: str) -> tuple[float | None, str | None]:
     return round(val, 2), None
 
 
-def _parse_non_negative_number(raw: str) -> tuple[float | None, str | None]:
+def _parse_non_negative_number(raw: str) -> tuple[float | None, OptionalNumParseError | None]:
     """Parse optional non-negative numeric fields like reorder_threshold."""
     cleaned = _clean_text(raw)
     if not cleaned:
@@ -440,6 +442,28 @@ def _parse_non_negative_number(raw: str) -> tuple[float | None, str | None]:
     if err == "negative":
         return qty, "negative"
     return qty, None
+
+
+def _audit_optional_price(
+    raw_value: str,
+    *,
+    label: str,
+    row_number: int,
+    issue_types: list[StockSheetIssueType],
+    reasons: list[str],
+) -> float | None:
+    val, err = _parse_currency_value(raw_value)
+    if err == "invalid":
+        if "invalid_price" not in issue_types:
+            issue_types.append("invalid_price")
+        reasons.append(
+            f"Row {row_number}: {label} '{raw_value.strip()}' is not a valid NPR amount."
+        )
+    elif err == "negative":
+        if "negative_price" not in issue_types:
+            issue_types.append("negative_price")
+        reasons.append(f"Row {row_number}: {label} '{raw_value.strip()}' cannot be negative.")
+    return val
 
 
 def _generate_unique_sku(existing_skus: set[str], category: str) -> str:
@@ -592,7 +616,7 @@ def process_stock_sheet_upload(
         issue_types: list[StockSheetIssueType] = []
         reasons: list[str] = []
 
-        # Match existing inventory by SKU and name, flagging cross-item copy-paste mismatches.
+        # Match existing inventory by SKU and name, flagging any SKU/name conflict.
         matched_by_sku: sqlite3.Row | None = by_sku.get(_normalize_key(raw_sku)) if raw_sku else None
         matched_by_name: sqlite3.Row | None = (
             by_name.get(_normalize_key(raw_name)) if raw_name else None
@@ -601,8 +625,8 @@ def process_stock_sheet_upload(
 
         if (
             matched_by_sku is not None
-            and matched_by_name is not None
-            and int(matched_by_sku["id"]) != int(matched_by_name["id"])
+            and raw_name
+            and _normalize_key(raw_name) != _normalize_key(str(matched_by_sku["name"]))
         ):
             issue_types.append("sku_name_mismatch")
             reasons.append(
@@ -632,31 +656,20 @@ def process_stock_sheet_upload(
             )
 
         # Validate optional prices.
-        cost_val, cost_err = _parse_currency_value(raw_cost)
-        if cost_err == "invalid":
-            issue_types.append("invalid_price")
-            reasons.append(
-                f"Row {row_number}: unit cost '{raw_cost.strip()}' is not a valid NPR amount."
-            )
-        elif cost_err == "negative":
-            issue_types.append("negative_price")
-            reasons.append(
-                f"Row {row_number}: unit cost '{raw_cost.strip()}' cannot be negative."
-            )
-
-        price_val, price_err = _parse_currency_value(raw_price)
-        if price_err == "invalid":
-            if "invalid_price" not in issue_types:
-                issue_types.append("invalid_price")
-            reasons.append(
-                f"Row {row_number}: selling price '{raw_price.strip()}' is not a valid NPR amount."
-            )
-        elif price_err == "negative":
-            if "negative_price" not in issue_types:
-                issue_types.append("negative_price")
-            reasons.append(
-                f"Row {row_number}: selling price '{raw_price.strip()}' cannot be negative."
-            )
+        cost_val = _audit_optional_price(
+            raw_cost,
+            label="unit cost",
+            row_number=row_number,
+            issue_types=issue_types,
+            reasons=reasons,
+        )
+        price_val = _audit_optional_price(
+            raw_price,
+            label="selling price",
+            row_number=row_number,
+            issue_types=issue_types,
+            reasons=reasons,
+        )
 
         # Validate optional reorder threshold.
         threshold_val, threshold_err = _parse_non_negative_number(raw_threshold)
@@ -793,7 +806,7 @@ def process_stock_sheet_upload(
             f"Audited {safe_filename}, but found no valid rows to import. "
             f"{len(flagged_rows)} row{'s were' if len(flagged_rows) != 1 else ' was'} flagged with errors."
             if flagged_rows
-            else f"Uploaded {safe_filename}, but it contained no stock rows to import."
+            else f"Uploaded {safe_filename}, but it contained no inventory items to import."
         )
         return StockSheetUploadResponse(
             filename=safe_filename,
@@ -842,10 +855,16 @@ def process_stock_sheet_upload(
                 "inventory_id": item.inventory_id,
                 "sku": item.sku,
                 "name": item.name,
+                "category": item.category,
                 "unit": item.unit,
                 "before": item.quantity_before,
                 "after": item.quantity_after,
                 "delta": item.quantity_delta,
+                "reorder_threshold": item.reorder_threshold,
+                "unit_cost_before": item.unit_cost_before,
+                "unit_cost_after": item.unit_cost_after,
+                "selling_price_before": item.selling_price_before,
+                "selling_price_after": item.selling_price_after,
             }
             for item in updates
         ],

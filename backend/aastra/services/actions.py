@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from aastra.db import db_session
 from aastra.formatting import format_npr_spoken, format_qty, sanitize_tts
@@ -21,6 +22,8 @@ from aastra.schemas import (
     PendingActionResponse,
     PendingActionStatus,
     PendingActionType,
+    StockSheetNewItemPreview,
+    StockSheetUpdatePreview,
 )
 from aastra.services.alerts import get_active_alerts, sync_operational_alerts
 from aastra.services.customers import get_customers_space
@@ -393,13 +396,28 @@ def _execute_update_stock(
     )
 
 
+def _validate_non_negative_inventory_fields(
+    *,
+    label: str,
+    quantity: float,
+    unit_cost: float,
+    selling_price: float,
+    reorder_threshold: float,
+) -> None:
+    if quantity < 0 or unit_cost < 0 or selling_price < 0 or reorder_threshold < 0:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Invalid negative quantity, price, or threshold for '{label}'.",
+        )
+
+
 def _execute_bulk_update_stock(
     conn: sqlite3.Connection, payload: dict[str, Any], now_iso: str
 ) -> str:
-    updates = payload.get("updates")
-    new_items = payload.get("new_items")
-    updates_list = updates if isinstance(updates, list) else []
-    new_items_list = new_items if isinstance(new_items, list) else []
+    raw_updates = payload.get("updates")
+    raw_new_items = payload.get("new_items")
+    updates_list = raw_updates if isinstance(raw_updates, list) else []
+    new_items_list = raw_new_items if isinstance(raw_new_items, list) else []
 
     if not updates_list and not new_items_list:
         raise HTTPException(
@@ -407,27 +425,40 @@ def _execute_bulk_update_stock(
             detail="Bulk stock update contains no valid inventory changes to apply.",
         )
 
+    try:
+        parsed_updates = [StockSheetUpdatePreview.model_validate(item) for item in updates_list]
+        parsed_new_items = [
+            StockSheetNewItemPreview.model_validate(item) for item in new_items_list
+        ]
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Bulk stock update payload is malformed.",
+        ) from exc
+
     updated_count = 0
-    for upd in updates_list:
-        if not isinstance(upd, dict):
-            raise HTTPException(status_code=409, detail="Invalid bulk stock update entry.")
-        inv_id = int(upd["inventory_id"])
-        inv_row = conn.execute("SELECT id, name FROM inventory WHERE id = ?", (inv_id,)).fetchone()
+    for upd in parsed_updates:
+        inv_row = conn.execute(
+            "SELECT id, name FROM inventory WHERE id = ?",
+            (upd.inventory_id,),
+        ).fetchone()
         if inv_row is None:
             raise HTTPException(
                 status_code=409,
-                detail=f"Inventory item '{upd.get('name', inv_id)}' no longer exists.",
+                detail=f"Inventory item '{upd.name}' no longer exists.",
             )
 
-        qty_after = round(float(upd["quantity_after"]), 2)
-        unit_cost = round(float(upd["unit_cost_after"]), 2)
-        selling_price = round(float(upd["selling_price_after"]), 2)
-        reorder_threshold = round(float(upd["reorder_threshold"]), 2)
-        if qty_after < 0 or unit_cost < 0 or selling_price < 0 or reorder_threshold < 0:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Invalid negative quantity, price, or threshold for '{inv_row['name']}'.",
-            )
+        qty_after = round(upd.quantity_after, 2)
+        unit_cost = round(upd.unit_cost_after, 2)
+        selling_price = round(upd.selling_price_after, 2)
+        reorder_threshold = round(upd.reorder_threshold, 2)
+        _validate_non_negative_inventory_fields(
+            label=str(inv_row["name"]),
+            quantity=qty_after,
+            unit_cost=unit_cost,
+            selling_price=selling_price,
+            reorder_threshold=reorder_threshold,
+        )
 
         conn.execute(
             """
@@ -444,40 +475,40 @@ def _execute_bulk_update_stock(
             WHERE id = ?
             """,
             (
-                str(upd["category"]),
+                upd.category,
                 qty_after,
-                str(upd["unit"]),
+                upd.unit,
                 reorder_threshold,
                 unit_cost,
                 selling_price,
-                str(upd["supplier_name"]),
-                str(upd["supplier_contact"]),
+                upd.supplier_name,
+                upd.supplier_contact,
                 now_iso,
-                inv_id,
+                upd.inventory_id,
             ),
         )
         updated_count += 1
 
     created_count = 0
-    for new_item in new_items_list:
-        if not isinstance(new_item, dict):
-            raise HTTPException(status_code=409, detail="Invalid new inventory item entry.")
-        sku = str(new_item["sku"]).strip()
-        name = str(new_item["name"]).strip()
-        qty = round(float(new_item["quantity"]), 2)
-        unit_cost = round(float(new_item["unit_cost"]), 2)
-        selling_price = round(float(new_item["selling_price"]), 2)
-        reorder_threshold = round(float(new_item["reorder_threshold"]), 2)
+    for new_item in parsed_new_items:
+        sku = new_item.sku.strip()
+        name = new_item.name.strip()
+        qty = round(new_item.quantity, 2)
+        unit_cost = round(new_item.unit_cost, 2)
+        selling_price = round(new_item.selling_price, 2)
+        reorder_threshold = round(new_item.reorder_threshold, 2)
         if not sku or not name:
             raise HTTPException(
                 status_code=409,
                 detail="New inventory item is missing a valid SKU or name.",
             )
-        if qty < 0 or unit_cost < 0 or selling_price < 0 or reorder_threshold < 0:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Invalid negative quantity, price, or threshold for new item '{name}'.",
-            )
+        _validate_non_negative_inventory_fields(
+            label=name,
+            quantity=qty,
+            unit_cost=unit_cost,
+            selling_price=selling_price,
+            reorder_threshold=reorder_threshold,
+        )
 
         existing_sku = conn.execute(
             "SELECT id FROM inventory WHERE LOWER(sku) = LOWER(?)",
@@ -515,14 +546,14 @@ def _execute_bulk_update_stock(
             (
                 sku,
                 name,
-                str(new_item["category"]),
+                new_item.category,
                 qty,
-                str(new_item["unit"]),
+                new_item.unit,
                 reorder_threshold,
                 unit_cost,
                 selling_price,
-                str(new_item["supplier_name"]),
-                str(new_item["supplier_contact"]),
+                new_item.supplier_name,
+                new_item.supplier_contact,
                 now_iso,
             ),
         )
