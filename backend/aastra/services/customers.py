@@ -1,9 +1,10 @@
-"""Customers Space service: customer summaries, Udharo balances, and individual ledgers."""
+"""Customers Space service: customer summaries, Udharo balances, individual ledgers, and CRUD."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -12,15 +13,124 @@ from fastapi import HTTPException
 from aastra.db import db_session
 from aastra.formatting import format_npr_spoken, sanitize_tts
 from aastra.schemas import (
+    CustomerCreateRequest,
     CustomerDetailResponse,
     CustomerLedgerEntryResponse,
     CustomersSpaceResponse,
     CustomersSpaceSummary,
     CustomerSummaryResponse,
+    CustomerUpdateRequest,
     HudState,
     LedgerEntryType,
     LineItem,
 )
+from aastra.services.alerts import sync_operational_alerts
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def create_or_update_customer(
+    db_path: Path, req: CustomerCreateRequest
+) -> CustomerSummaryResponse:
+    """Create a new Customer Space or update an existing one by case-insensitive name."""
+    now_iso = _utc_now_iso()
+    name = req.name.strip()
+    phone = req.phone.strip()
+    address = req.address.strip()
+    notes = req.notes.strip()
+
+    with db_session(db_path) as conn:
+        existing = conn.execute(
+            "SELECT * FROM customers WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))",
+            (name,),
+        ).fetchone()
+        if existing is not None:
+            conn.execute(
+                """
+                UPDATE customers
+                SET phone = CASE WHEN ? != '' THEN ? ELSE phone END,
+                    address = CASE WHEN ? != '' THEN ? ELSE address END,
+                    notes = CASE WHEN ? != '' THEN ? ELSE notes END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (phone, phone, address, address, notes, notes, now_iso, int(existing["id"])),
+            )
+            row = conn.execute(
+                "SELECT * FROM customers WHERE id = ?", (int(existing["id"]),)
+            ).fetchone()
+            assert row is not None
+            return row_to_customer_summary(row)
+
+        cursor = conn.execute(
+            """
+            INSERT INTO customers (
+                name, phone, address, udharo_balance, total_purchases,
+                total_paid, notes, created_at, updated_at
+            ) VALUES (?, ?, ?, 0.0, 0.0, 0.0, ?, ?, ?)
+            """,
+            (name, phone, address, notes, now_iso, now_iso),
+        )
+        assert cursor.lastrowid is not None
+        row = conn.execute(
+            "SELECT * FROM customers WHERE id = ?", (int(cursor.lastrowid),)
+        ).fetchone()
+        assert row is not None
+        return row_to_customer_summary(row)
+
+
+def update_customer(
+    db_path: Path, customer_id: int, req: CustomerUpdateRequest
+) -> CustomerSummaryResponse:
+    """Update metadata for an existing Customer Space."""
+    now_iso = _utc_now_iso()
+    with db_session(db_path) as conn:
+        existing = conn.execute(
+            "SELECT * FROM customers WHERE id = ?", (customer_id,)
+        ).fetchone()
+        if existing is None:
+            raise HTTPException(
+                status_code=404, detail=f"Customer {customer_id} was not found."
+            )
+        name = req.name.strip() if req.name and req.name.strip() else str(existing["name"])
+        phone = req.phone.strip() if req.phone is not None else str(existing["phone"])
+        address = req.address.strip() if req.address is not None else str(existing["address"])
+        notes = req.notes.strip() if req.notes is not None else str(existing["notes"])
+        conn.execute(
+            """
+            UPDATE customers
+            SET name = ?, phone = ?, address = ?, notes = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (name, phone, address, notes, now_iso, customer_id),
+        )
+        row = conn.execute(
+            "SELECT * FROM customers WHERE id = ?", (customer_id,)
+        ).fetchone()
+        assert row is not None
+        return row_to_customer_summary(row)
+
+
+def delete_customer(db_path: Path, customer_id: int) -> None:
+    """Delete a Customer Space cleanly and refresh alerts."""
+    with db_session(db_path) as conn:
+        existing = conn.execute(
+            "SELECT id FROM customers WHERE id = ?", (customer_id,)
+        ).fetchone()
+        if existing is None:
+            raise HTTPException(
+                status_code=404, detail=f"Customer {customer_id} was not found."
+            )
+        if conn.execute("SELECT 1 FROM transactions WHERE customer_id=?", (customer_id,)).fetchone():
+            raise HTTPException(status_code=409, detail="Keep this customer to preserve transaction history.")
+        conn.execute(
+            "DELETE FROM customer_ledger WHERE customer_id = ?",
+            (customer_id,),
+        )
+        conn.execute("DELETE FROM customers WHERE id = ?", (customer_id,))
+        sync_operational_alerts(conn)
 
 
 def row_to_customer_summary(row: sqlite3.Row) -> CustomerSummaryResponse:
@@ -36,6 +146,8 @@ def row_to_customer_summary(row: sqlite3.Row) -> CustomerSummaryResponse:
         total_paid=round(float(row["total_paid"]), 2),
         has_udharo=udharo > 0,
         notes=str(row["notes"]),
+        party_type="retailer" if row["party_type"] == "retailer" else "customer",
+        is_favorite=bool(row["is_favorite"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
     )
@@ -48,7 +160,8 @@ def get_customers_space(db_path: Path) -> CustomersSpaceResponse:
             """
             SELECT
                 id, name, phone, address, udharo_balance,
-                total_purchases, total_paid, notes, created_at, updated_at
+                total_purchases, total_paid, notes, party_type, is_favorite,
+                created_at, updated_at
             FROM customers
             ORDER BY udharo_balance DESC, name ASC
             """
@@ -122,7 +235,8 @@ def get_customer_detail(db_path: Path, customer_id: int) -> CustomerDetailRespon
             """
             SELECT
                 id, name, phone, address, udharo_balance,
-                total_purchases, total_paid, notes, created_at, updated_at
+                total_purchases, total_paid, notes, party_type, is_favorite,
+                created_at, updated_at
             FROM customers
             WHERE id = ?
             """,

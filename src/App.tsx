@@ -1,17 +1,18 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { AnimatePresence, MotionConfig } from 'framer-motion';
-import { SiteHeader, type PageId } from './components/SiteHeader';
-import { HomePage } from './components/HomePage';
-import { CapabilitiesPage } from './components/CapabilitiesPage';
-import { WorkflowPage } from './components/WorkflowPage';
-import { SecurityAndRequestSection } from './components/SecurityAndRequestSection';
-import { LoginPage } from './components/LoginPage';
-import { WorkspacePage } from './components/WorkspacePage';
-import { Footer } from './components/Footer';
-import { PageTransition } from './components/MotionPrimitives';
-import { AuthProvider, useAuth } from './components/AuthContext';
-import { ErrorBoundary } from './components/ErrorBoundary';
-import { INITIAL_WORKSPACE_STATE } from './data/seedData';
+import type { PageId } from './types';
+import { HomePage } from './pages/HomePage';
+import { CapabilitiesPage } from './pages/CapabilitiesPage';
+import { WorkflowPage } from './pages/WorkflowPage';
+import { PrivacyPage } from './pages/PrivacyPage';
+import { LoginPage } from './pages/LoginPage';
+import { Footer } from './components/layout/Footer';
+import { PageTransition } from './components/common/MotionPrimitives';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { ThemeProvider } from './context/ThemeContext';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
+
+const WorkspacePage = lazy(async () => ({ default: (await import('./pages/WorkspacePage')).WorkspacePage }));
 
 const VALID_PAGES = new Set<PageId>([
   'home',
@@ -67,11 +68,7 @@ function AppShell() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="min-h-screen flex flex-col bg-white text-[#101b22]">
-        {activePage !== 'home' && !isFullscreenWorkspace && (
-          <SiteHeader activePage={activePage} onNavigate={handleNavigate} variant="solid" />
-        )}
-
+      <div className="min-h-screen flex flex-col bg-white dark:bg-[#0b141a] text-[#101b22] dark:text-[#eef4f8] transition-colors duration-200">
         <main className="flex-1">
           <AnimatePresence mode="wait">
             {activePage === 'home' && (
@@ -81,10 +78,7 @@ function AppShell() {
             )}
             {activePage === 'capabilities' && (
               <PageTransition pageKey="capabilities">
-                <CapabilitiesPage
-                  workspace={INITIAL_WORKSPACE_STATE}
-                  onNavigate={handleNavigate}
-                />
+                <CapabilitiesPage onNavigate={handleNavigate} />
               </PageTransition>
             )}
             {activePage === 'workflow' && (
@@ -94,7 +88,7 @@ function AppShell() {
             )}
             {activePage === 'security' && (
               <PageTransition pageKey="security">
-                <SecurityAndRequestSection />
+                <PrivacyPage onNavigate={handleNavigate} />
               </PageTransition>
             )}
             {activePage === 'login' && (
@@ -107,10 +101,12 @@ function AppShell() {
             )}
             {activePage === 'workspace' && (
               <PageTransition pageKey="workspace">
-                <WorkspacePage
-                  onSignedOut={() => handleNavigate('home')}
-                  onNavigate={handleNavigate}
-                />
+                <Suspense fallback={<p className="p-8">Loading workspace…</p>}>
+                  <WorkspacePage
+                    onSignedOut={() => handleNavigate('home')}
+                    onNavigate={handleNavigate}
+                  />
+                </Suspense>
               </PageTransition>
             )}
           </AnimatePresence>
@@ -125,9 +121,11 @@ function AppShell() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <AuthProvider>
-        <AppShell />
-      </AuthProvider>
+      <ThemeProvider>
+        <AuthProvider>
+          <AppShell />
+        </AuthProvider>
+      </ThemeProvider>
     </ErrorBoundary>
   );
 }

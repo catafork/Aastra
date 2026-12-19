@@ -1,0 +1,14 @@
+# 03: Unified SQLite Parties, Favourites & Interactive Customer Space
+
+**What to build:** Eliminate split-brain party storage by moving all customers, retailers, and **Favourites** into the single SQLite database (with a safe additive schema migration for existing databases that adds party type, favourite flag, and email fields, and removing party/favourite persistence from the Express JSON file). Ensure the **Parties** view reliably lists and filters `All`, `Favourites`, `Customers`, and `Retailers`, with 1-click favourite starring that never desyncs when a party is renamed or updated. Upgrade clicking any customer or retailer—especially regular buyers inside **Favourites**—into a dedicated, interactive **Customer Space** drawer/modal that puts everything about that buyer in one clear place: summary KPI cards (Total Bought, Total Paid, Outstanding Balance Due, Order Count), a searchable itemized history of every purchase, return, and payment (showing exact product name, quantity, true unit, price, date, and payment status), and inline quick actions right inside the **Customer Space** to **Log Sale**, **Record Payment**, **Toggle Favourite**, and **Edit Contact** (name, phone, email, address, party type, notes). Every inline action performed inside a **Customer Space** must immediately update SQLite, refresh the open **Customer Space**, and broadcast SSE updates to Ledger, Sales, Stock, Parties, and Dashboard KPIs. Include a visible **"Ask Aastra"** trigger inside the **Customer Space** ready to scope chat queries to that party.
+
+**Blocked by:** 01: Clean Slate — Dead Code Removal, Stock Sheet & Commands Retirement, Minimal NPR Seed
+
+**Status:** ready-for-agent
+
+- [ ] Customers, retailers, and `is_favorite` flags are persisted solely in SQLite; the Express JSON store no longer stores or merges party/favourite records.
+- [ ] Renaming a customer or retailer preserves their Favourite status, full transaction history, and balance due with zero orphaned or duplicate party rows.
+- [ ] Filtering **Parties** by `All`, `Favourites`, `Customers`, and `Retailers` displays accurate, live SQLite-backed records and supports adding, starring/unstarring, and editing parties.
+- [ ] Clicking any party opens their interactive **Customer Space** showing accurate Total Bought, Total Paid, Outstanding Balance Due, Order Count, and searchable itemized history (item, quantity, true unit, amount, date, payment status).
+- [ ] Inline **Log Sale**, **Record Payment**, **Toggle Favourite**, and **Edit Contact** actions work directly inside the **Customer Space**, deduct stock / update balance due atomically, and immediately refresh both the open **Customer Space** and all workspace tabs via SSE.
+- [ ] Backend HTTP tests verify SQLite party/favourite CRUD, rename-preserves-favourite, inline payment reducing balance due, and complete itemized **Customer Space** detail retrieval.

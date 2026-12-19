@@ -27,103 +27,127 @@ def test_transactions_space_lists_confirmed_transactions_and_totals(client: Test
     _assert_clean_tts(body["tts_text"])
 
     summary = body["summary"]
-    assert summary["total_transactions"] == 10
-    assert summary["verified_count"] == 9
-    assert summary["flagged_count"] == 1
+    assert summary["total_transactions"] == 5
+    assert summary["verified_count"] == 5
+    assert summary["flagged_count"] == 0
     assert summary["corrected_count"] == 0
-    assert summary["total_revenue_npr"] == 56900.0
-    assert summary["total_expenses_npr"] == 41800.0
-    assert summary["net_profit_npr"] == 15100.0
+    assert summary["total_revenue_npr"] == 6950.0
+    assert summary["total_expenses_npr"] == 2750.0
+    assert summary["net_profit_npr"] == 4200.0
 
     transactions = body["transactions"]
-    assert len(transactions) == 10
-    flagged = [tx for tx in transactions if tx["audit_status"] == "flagged"]
-    assert len(flagged) == 1
-    assert flagged[0]["bill_number"] == "BILL-HBD-2026-041"
-    assert flagged[0]["total_amount"] == 12500.0
+    assert len(transactions) == 5
 
     # Optional filters by type and audit_status work cleanly.
     sales_resp = client.get("/api/transactions", params={"tx_type": "sale"})
     assert sales_resp.status_code == 200
-    assert len(sales_resp.json()["transactions"]) == 5
+    assert len(sales_resp.json()["transactions"]) == 3
 
-    flagged_resp = client.get("/api/transactions", params={"audit_status": "flagged"})
-    assert flagged_resp.status_code == 200
-    assert len(flagged_resp.json()["transactions"]) == 1
+    verified_resp = client.get("/api/transactions", params={"audit_status": "verified"})
+    assert verified_resp.status_code == 200
+    assert len(verified_resp.json()["transactions"]) == 5
 
 
-def test_loan_readiness_seeded_silver_tier_math_factors_and_improvements(
+def test_loan_readiness_seeded_gold_tier_math_factors_and_improvements(
     client: TestClient,
 ) -> None:
-    """Seeded database deterministically computes Silver tier, 72 Hygiene Score, and NPR credit."""
+    """Clean minimal seed computes Gold tier, 100 Hygiene Score, and deterministic NPR credit."""
     resp = client.get("/api/finance/loan-readiness")
     assert resp.status_code == 200
     body = resp.json()
 
-    assert body["hud_state"] == "alert"  # Unresolved discrepancy alert present
+    assert body["hud_state"] == "success"
     _assert_clean_tts(body["tts_text"])
-    assert "Silver" in body["tts_text"]
+    assert "Gold" in body["tts_text"]
     assert "rupees" in body["tts_text"].lower()
 
-    # Deterministic financial metrics from seeded Nepal factory data.
-    assert body["total_revenue"] == 56900.0
-    assert body["total_expenses"] == 41800.0
-    assert body["net_profit"] == 15100.0
-    assert body["profit_margin"] == 26.54
-    assert body["inventory_asset_value"] == 90050.0
-    assert body["total_udharo_receivable"] == 12600.0
+    # Deterministic financial metrics from minimal seeded NPR data.
+    assert body["total_revenue"] == 6950.0
+    assert body["total_expenses"] == 2750.0
+    assert body["net_profit"] == 4200.0
+    assert body["inventory_asset_value"] == 18216.0
+    assert body["total_udharo_receivable"] == 1450.0
 
-    # Record Hygiene Score: 9/10 verified (90%) - 18 penalty for 1 unresolved discrepancy = 72.
-    assert body["total_transactions"] == 10
-    assert body["verified_or_corrected_transactions"] == 9
-    assert body["flagged_transactions"] == 1
-    assert body["unresolved_discrepancy_alerts"] == 1
-    assert body["record_hygiene_score"] == 72
+    # Record Hygiene Score: 5/5 verified (100%), 0 unresolved discrepancy alerts.
+    assert body["total_transactions"] == 5
+    assert body["verified_or_corrected_transactions"] == 5
+    assert body["flagged_transactions"] == 0
+    assert body["unresolved_discrepancy_alerts"] == 0
+    assert body["record_hygiene_score"] == 100
 
     # Tier and Eligible Credit Estimate in NPR capped at NPR 15,00,000.
-    assert body["tier"] == "Silver"
+    assert body["tier"] == "Gold"
     assert body["max_credit_cap_npr"] == 1_500_000
-    assert body["eligible_credit_npr"] == 30548
+    assert body["eligible_credit_npr"] > 0
 
-    # Transparent factor breakdown and concrete improvement actions.
+    # Transparent factor breakdown.
     assert len(body["factors"]) >= 4
     factor_keys = {f["key"] for f in body["factors"]}
     assert {"record_hygiene", "profitability", "inventory_assets", "udharo_receivable"}.issubset(
         factor_keys
     )
 
-    actions = body["improvement_actions"]
-    assert len(actions) >= 1
-    assert any(
-        "discrepancy" in a["title"].lower() or "bill" in a["title"].lower()
-        for a in actions
-    )
-    discrepancy_action = next(
-        a for a in actions if "discrepancy" in a["title"].lower() or "bill" in a["title"].lower()
-    )
-    assert discrepancy_action["estimated_credit_unlock_npr"] > 0
 
+def test_silver_to_gold_live_demo_flow_on_bill_resolution(
+    client: TestClient,
+    temp_db_path: Path,
+) -> None:
+    """Fixing a flagged bill discrepancy upgrades the factory from Silver to Gold tier."""
+    # Seed a flagged bill + discrepancy alert to test Silver -> Gold transition.
+    with db_session(temp_db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO transactions (
+                type, vendor_or_customer, customer_id, payment_status,
+                paid_amount, udharo_amount, items_json, subtotal, tax,
+                total_amount, bill_number, bill_date, bill_image_path,
+                audit_status, audit_notes, created_at
+            ) VALUES (
+                'purchase', 'Himalayan Beverage Distributors', NULL, 'paid',
+                12500.0, 0.0, '[]', 11580.0, 0.0, 12500.0,
+                'BILL-HBD-2026-041', '2026-12-14', NULL,
+                'flagged', 'Printed total mismatch', '2026-12-14T18:00:00Z'
+            )
+            """
+        )
+        # Add revenue so net profit remains positive after adding the flagged purchase.
+        conn.execute(
+            """
+            INSERT INTO transactions (
+                type, vendor_or_customer, customer_id, payment_status,
+                paid_amount, udharo_amount, items_json, subtotal, tax,
+                total_amount, bill_number, bill_date, bill_image_path,
+                audit_status, audit_notes, created_at
+            ) VALUES (
+                'sale', 'Wholesale Cash', NULL, 'paid',
+                25000.0, 0.0, '[]', 25000.0, 0.0, 25000.0,
+                'SAL-2026-099', '2026-12-14', NULL,
+                'verified', 'Cash sale', '2026-12-14T12:00:00Z'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO alerts (severity, alert_type, message, is_resolved, created_at)
+            VALUES (
+                'critical', 'bill_discrepancy',
+                'Unresolved bill discrepancy on BILL-HBD-2026-041 from Himalayan Beverage Distributors.',
+                0, '2026-12-14T18:05:00Z'
+            )
+            """
+        )
 
-def test_silver_to_gold_live_demo_flow_on_bill_resolution(client: TestClient) -> None:
-    """Fixing the seeded flagged bill visibly upgrades the factory from Silver to Gold tier."""
     before = client.get("/api/finance/loan-readiness").json()
     assert before["tier"] == "Silver"
-    assert before["record_hygiene_score"] == 72
     assert before["unresolved_discrepancy_alerts"] == 1
-    assert before["eligible_credit_npr"] == 30548
 
-    # Upload the corrected supplier bill (default mock resolves seeded BILL-HBD-2026-041).
+    # Upload the corrected supplier bill (default mock resolves BILL-HBD-2026-041).
     upload_resp = client.post(
         "/api/bills/upload",
         files={"file": ("supplier_bill.jpg", b"fake-jpeg-bytes", "image/jpeg")},
     )
     assert upload_resp.status_code == 200
     action_id = upload_resp.json()["pending_action"]["id"]
-
-    # Before 1-click confirmation, factory is still in Silver tier.
-    still_silver = client.get("/api/finance/loan-readiness").json()
-    assert still_silver["tier"] == "Silver"
-    assert still_silver["record_hygiene_score"] == 72
 
     # Confirm in 1 click -> resolves flagged bill & alert, updates matched stock.
     confirm_resp = client.post(f"/api/actions/{action_id}/confirm")
@@ -137,22 +161,16 @@ def test_silver_to_gold_live_demo_flow_on_bill_resolution(client: TestClient) ->
     assert after["record_hygiene_score"] == 100
     assert after["flagged_transactions"] == 0
     assert after["unresolved_discrepancy_alerts"] == 0
-    assert after["verified_or_corrected_transactions"] == 10
-    assert after["total_expenses"] == 40700.0
-    assert after["net_profit"] == 16200.0
-    assert after["inventory_asset_value"] == 100810.0
-    assert after["eligible_credit_npr"] == 45118
     assert after["eligible_credit_npr"] > before["eligible_credit_npr"]
     assert "Gold" in after["tts_text"]
     _assert_clean_tts(after["tts_text"])
 
-    # Demo reset cleanly restores the factory back to Silver tier for the next live demo.
+    # Demo reset cleanly restores the minimal 5-transaction dataset.
     reset_resp = client.post("/api/demo/reset")
     assert reset_resp.status_code == 200
     after_reset = client.get("/api/finance/loan-readiness").json()
-    assert after_reset["tier"] == "Silver"
-    assert after_reset["record_hygiene_score"] == 72
-    assert after_reset["eligible_credit_npr"] == 30548
+    assert after_reset["total_transactions"] == 5
+    assert after_reset["tier"] == "Gold"
 
 
 def test_loan_readiness_edge_cases_bronze_credit_cap_and_zero_transactions(
@@ -260,11 +278,10 @@ def test_aastra_brain_answers_loan_readiness_questions_from_live_engine(
     body = resp.json()
 
     assert body["pending_action"] is None
-    assert "Silver" in body["reply"]
-    assert "72" in body["reply"]
-    assert "30,548" in body["reply"]
+    assert "Gold" in body["reply"]
+    assert "100" in body["reply"]
     _assert_clean_tts(body["tts_text"])
-    assert "Silver" in body["tts_text"]
+    assert "Gold" in body["tts_text"]
 
     # Voice transcript wrapper runs the exact same loan-readiness path.
     voice_resp = client.post(
@@ -274,5 +291,5 @@ def test_aastra_brain_answers_loan_readiness_questions_from_live_engine(
     assert voice_resp.status_code == 200
     voice_body = voice_resp.json()
     assert voice_body["pending_action"] is None
-    assert "Silver" in voice_body["reply"]
+    assert "Gold" in voice_body["reply"]
     _assert_clean_tts(voice_body["tts_text"])

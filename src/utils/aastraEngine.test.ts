@@ -5,15 +5,142 @@ import {
   applyApprovedAction,
   computeAccountingTotals,
   computeAccountSummary,
+  formatCurrency,
   getLowStockItems,
   matchVoiceIntent,
   validateWalkthroughRequest,
+  type AastraWorkspaceState,
+  type InvoiceLineItem,
 } from './aastraEngine';
 import { resolveLoginIdentifier, sanitizeSku, sanitizeUsername } from './validation';
-import { INITIAL_WORKSPACE_STATE, SAMPLE_INVOICE_LINES } from '../data/seedData';
+
+const FIXTURE_WORKSPACE_STATE: AastraWorkspaceState = {
+  lastSearchQuery: null,
+  inventory: [
+    {
+      id: 'inv-1',
+      sku: 'SKU-OIL-01',
+      name: 'Cold-Pressed Mustard Oil (15L)',
+      category: 'Pantry',
+      stock: 6,
+      reorderAt: 10,
+      unitPrice: 1340,
+      supplier: 'Metro Traders',
+    },
+    {
+      id: 'inv-2',
+      sku: 'SKU-COF-04',
+      name: 'Single-Origin Roast Beans (1kg)',
+      category: 'Beverage',
+      stock: 28,
+      reorderAt: 12,
+      unitPrice: 680,
+      supplier: 'Malabar Roasters',
+    },
+    {
+      id: 'inv-3',
+      sku: 'SKU-FLT-09',
+      name: 'Brass Coffee Filter Set',
+      category: 'Hardware',
+      stock: 4,
+      reorderAt: 8,
+      unitPrice: 390,
+      supplier: 'Kaveri Wholesale',
+    },
+    {
+      id: 'inv-4',
+      sku: 'SKU-JAR-12',
+      name: 'Borosilicate Storage Jars (6-pk)',
+      category: 'Packaging',
+      stock: 19,
+      reorderAt: 6,
+      unitPrice: 540,
+      supplier: 'Bharat Supply',
+    },
+  ],
+  ledger: [
+    {
+      id: 'tx-101',
+      date: '18 Dec',
+      description: 'Counter sales summary — Morning shift',
+      category: 'Sale',
+      amount: 18400,
+      source: 'Voice',
+    },
+    {
+      id: 'tx-102',
+      date: '17 Dec',
+      description: 'Malabar Roasters — Bean restock',
+      category: 'Purchase',
+      amount: 13600,
+      source: 'Invoice OCR',
+    },
+    {
+      id: 'tx-103',
+      date: '16 Dec',
+      description: 'Retail order — Greenleaf Bakery',
+      category: 'Sale',
+      amount: 9250,
+      source: 'Manual',
+    },
+  ],
+  messages: [
+    {
+      id: 'msg-1',
+      channel: 'email',
+      sender: 'Metro Traders',
+      subject: 'Friday oil delivery slot',
+      preview: 'Confirming if you need 40 tins of Mustard Oil at Rs. 1,340 each.',
+      time: '10:14 AM',
+      status: 'Needs reply',
+    },
+  ],
+};
+
+const FIXTURE_INVOICE_LINES: InvoiceLineItem[] = [
+  {
+    id: 'line-1',
+    sku: 'SKU-OIL-01',
+    description: 'Cold-Pressed Mustard Oil (15L)',
+    qty: 8,
+    unitPrice: 1340,
+    statedTotal: 11360,
+  },
+  {
+    id: 'line-2',
+    sku: 'SKU-JAR-12',
+    description: 'Borosilicate Storage Jars (6-pk)',
+    qty: 10,
+    unitPrice: 540,
+    statedTotal: 5400,
+  },
+  {
+    id: 'line-3',
+    sku: 'SKU-OIL-01',
+    description: 'Cold-Pressed Mustard Oil (15L)',
+    qty: 2,
+    unitPrice: 1340,
+    statedTotal: 2680,
+  },
+  {
+    id: 'line-4',
+    sku: 'SKU-FLT-09',
+    description: 'Brass Coffee Filter Set',
+    qty: 5,
+    unitPrice: 424,
+    statedTotal: 2120,
+  },
+];
+
+test('formatCurrency always formats in Rs. (NPR) without Indian rupee symbol', () => {
+  assert.equal(formatCurrency(2400), 'Rs. 2,400');
+  assert.equal(formatCurrency(18.5), 'Rs. 18.5');
+  assert.equal(formatCurrency(-500), '-Rs. 500');
+  assert.ok(!formatCurrency(12345).includes('\u20b9'));
+});
 
 test('getLowStockItems returns only items at or below reorder threshold', () => {
-  const low = getLowStockItems(INITIAL_WORKSPACE_STATE.inventory);
+  const low = getLowStockItems(FIXTURE_WORKSPACE_STATE.inventory);
   assert.equal(low.length, 2);
   assert.deepEqual(
     low.map((i) => i.sku),
@@ -22,32 +149,32 @@ test('getLowStockItems returns only items at or below reorder threshold', () => 
 });
 
 test('record_sale intent enforces permission gate and updates ledger and stock when approved', () => {
-  const result = matchVoiceIntent('Record a ₹14,500 counter sale', INITIAL_WORKSPACE_STATE, 'act-99');
+  const result = matchVoiceIntent('Record a Rs. 14,500 counter sale', FIXTURE_WORKSPACE_STATE, 'act-99');
   assert.equal(result.intent, 'record_sale');
   assert.ok(result.pendingAction);
   assert.equal(result.pendingAction.requiresPermission, true);
   assert.equal(result.pendingAction.payload.amount, 14500);
 
-  const { nextState } = applyApprovedAction(INITIAL_WORKSPACE_STATE, result.pendingAction, 'Today');
-  assert.equal(nextState.ledger.length, INITIAL_WORKSPACE_STATE.ledger.length + 1);
+  const { nextState } = applyApprovedAction(FIXTURE_WORKSPACE_STATE, result.pendingAction, 'Today');
+  assert.equal(nextState.ledger.length, FIXTURE_WORKSPACE_STATE.ledger.length + 1);
   assert.equal(nextState.ledger[0].amount, 14500);
-  assert.equal(nextState.inventory[0].stock, INITIAL_WORKSPACE_STATE.inventory[0].stock - 2);
+  assert.equal(nextState.inventory[0].stock, FIXTURE_WORKSPACE_STATE.inventory[0].stock - 2);
 });
 
 test('voice parser distinguishes Sales Return, Purchase Return, Purchase, Expense, and Other Income', () => {
-  const sr = matchVoiceIntent('Record 1200 sales return from Ravi', INITIAL_WORKSPACE_STATE, 'a1');
+  const sr = matchVoiceIntent('Record 1200 sales return from Ravi', FIXTURE_WORKSPACE_STATE, 'a1');
   assert.equal(sr.pendingAction?.payload.category, 'Sales Return');
   assert.equal(sr.pendingAction?.payload.amount, 1200);
 
-  const pr = matchVoiceIntent('Log 2500 purchase return to Kaveri', INITIAL_WORKSPACE_STATE, 'a2');
+  const pr = matchVoiceIntent('Log 2500 purchase return to Kaveri', FIXTURE_WORKSPACE_STATE, 'a2');
   assert.equal(pr.pendingAction?.payload.category, 'Purchase Return');
   assert.equal(pr.pendingAction?.payload.amount, 2500);
 
-  const ex = matchVoiceIntent('Add 650 electricity expense', INITIAL_WORKSPACE_STATE, 'a3');
+  const ex = matchVoiceIntent('Add 650 electricity expense', FIXTURE_WORKSPACE_STATE, 'a3');
   assert.equal(ex.pendingAction?.payload.category, 'Expense');
   assert.equal(ex.pendingAction?.payload.amount, 650);
 
-  const oi = matchVoiceIntent('Log 1500 other income rebate', INITIAL_WORKSPACE_STATE, 'a4');
+  const oi = matchVoiceIntent('Log 1500 other income rebate', FIXTURE_WORKSPACE_STATE, 'a4');
   assert.equal(oi.pendingAction?.payload.category, 'Other Income');
   assert.equal(oi.pendingAction?.payload.amount, 1500);
 });
@@ -70,17 +197,17 @@ test('computeAccountingTotals calculates net sales, net purchases, gross profit,
 });
 
 test('draft_email marks matching Email message as Sent upon approval', () => {
-  const result = matchVoiceIntent('Draft email reply to Metro Traders', INITIAL_WORKSPACE_STATE, 'act-em');
+  const result = matchVoiceIntent('Draft email reply to Metro Traders', FIXTURE_WORKSPACE_STATE, 'act-em');
   assert.equal(result.intent, 'draft_email');
   assert.ok(result.pendingAction);
 
-  const { nextState } = applyApprovedAction(INITIAL_WORKSPACE_STATE, result.pendingAction, 'Today');
+  const { nextState } = applyApprovedAction(FIXTURE_WORKSPACE_STATE, result.pendingAction, 'Today');
   const metroMsg = nextState.messages.find((m) => m.sender === 'Metro Traders');
   assert.equal(metroMsg?.status, 'Sent');
 });
 
 test('analyzeInvoiceIssues detects math mismatch and duplicate SKU accurately', () => {
-  const analysis = analyzeInvoiceIssues(SAMPLE_INVOICE_LINES);
+  const analysis = analyzeInvoiceIssues(FIXTURE_INVOICE_LINES);
   assert.equal(analysis.issues.length, 2);
   assert.equal(analysis.issues[0].kind, 'math_mismatch');
   assert.equal(analysis.issues[0].deltaAmount, 640);
@@ -90,7 +217,7 @@ test('analyzeInvoiceIssues detects math mismatch and duplicate SKU accurately', 
 });
 
 test('computeAccountSummary computes sales, purchases, and net balance', () => {
-  const summary = computeAccountSummary(INITIAL_WORKSPACE_STATE.ledger);
+  const summary = computeAccountSummary(FIXTURE_WORKSPACE_STATE.ledger);
   assert.equal(summary.totalSales, 27650);
   assert.equal(summary.totalPurchases, 13600);
   assert.equal(summary.netBalance, 14050);
@@ -143,7 +270,7 @@ test('sanitizers enforce blueprint character and length invariants', () => {
 
 test('wake-word natural command "Aastra Ram bought 3 packets of biscuits from us" parses party, qty, and Sale', () => {
   const withStock = {
-    ...INITIAL_WORKSPACE_STATE,
+    ...FIXTURE_WORKSPACE_STATE,
     inventory: [
       {
         id: 'b1',
@@ -155,7 +282,7 @@ test('wake-word natural command "Aastra Ram bought 3 packets of biscuits from us
         unitPrice: 30,
         supplier: 'Metro Traders',
       },
-      ...INITIAL_WORKSPACE_STATE.inventory,
+      ...FIXTURE_WORKSPACE_STATE.inventory,
     ],
   };
 
@@ -171,7 +298,7 @@ test('wake-word natural command "Aastra Ram bought 3 packets of biscuits from us
 test('natural retailer purchase, sales return, and favorite party commands parse accurately', () => {
   const pur = matchVoiceIntent(
     'Aastra we bought 10 boxes of tea from Metro Traders for 4500',
-    INITIAL_WORKSPACE_STATE,
+    FIXTURE_WORKSPACE_STATE,
     'act-p1'
   );
   assert.equal(pur.pendingAction?.payload.category, 'Purchase');
@@ -180,16 +307,30 @@ test('natural retailer purchase, sales return, and favorite party commands parse
 
   const ret = matchVoiceIntent(
     'Aastra Ram returned 1 packet of biscuits',
-    INITIAL_WORKSPACE_STATE,
+    FIXTURE_WORKSPACE_STATE,
     'act-r1'
   );
   assert.equal(ret.pendingAction?.payload.category, 'Sales Return');
   assert.equal(ret.pendingAction?.payload.partyName, 'Ram');
 
-  const fav = matchVoiceIntent('Aastra mark Ram as favorite', INITIAL_WORKSPACE_STATE, 'act-f1');
+  const fav = matchVoiceIntent('Aastra mark Ram as favorite', FIXTURE_WORKSPACE_STATE, 'act-f1');
   assert.equal(fav.intent, 'favorite_party');
   assert.equal(fav.pendingAction?.payload.partyName, 'Ram');
-  const { nextState } = applyApprovedAction(INITIAL_WORKSPACE_STATE, fav.pendingAction!, 'Today');
+  const { nextState } = applyApprovedAction(FIXTURE_WORKSPACE_STATE, fav.pendingAction!, 'Today');
   assert.equal(nextState.parties?.[0].name, 'Ram');
   assert.equal(nextState.parties?.[0].isFavorite, true);
+});
+
+test('credit sales, payments and paise stay separate in cash flow and revenue', () => {
+  const common = { date: '2026-12-19', source: 'Manual' as const, description: 'Test' };
+  const totals = computeAccountingTotals([
+    { ...common, id: '1', category: 'Sale', amount: 9.75, paidAmount: 2.50 },
+    { ...common, id: '2', category: 'Sale', amount: 3.00, paidAmount: 0 },
+    { ...common, id: '3', category: 'Other Income', isPayment: true, amount: 1.01 },
+    { ...common, id: '4', category: 'Expense', amount: 0.01 },
+  ]);
+  assert.equal(totals.grossSales, 12.75);
+  assert.equal(totals.otherIncome, 0);
+  assert.equal(totals.totalInflow, 3.51);
+  assert.equal(totals.netCashFlow, 3.50);
 });

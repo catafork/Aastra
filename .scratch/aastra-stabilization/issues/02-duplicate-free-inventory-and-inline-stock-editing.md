@@ -1,0 +1,14 @@
+# 02: Duplicate-Free Inventory & Full Inline Stock Editing
+
+**What to build:** Make **Inventory Item** management rock-solid so an owner can add, update, restock, or delete products without the system ever breaking, throwing random results, or allowing the same item to appear twice or three times. Enforce strict case-insensitive uniqueness on both **Inventory Item** name and SKU inside atomic SQLite transactions so concurrent or repeated creation requests return a clean, human-readable conflict error instead of creating duplicate rows. Upgrade the **Stock** view so every field of an **Inventory Item**—name, SKU, category, unit (such as `packet`, `Gallon`, `piece`, `kg`, `liter`), unit cost, selling price, current quantity, and reorder threshold—can be edited inline cleanly with client and server validation (rejecting negative quantities, negative costs, or blank names). Ensure adding a brand-new **Inventory Item** through the UI accepts real category, unit, unit cost, selling price, and reorder threshold (no silent `Rs. 0` defaults when fields are required), automatically creates a low-stock **Alert** when quantity is at or below the reorder threshold, automatically resolves that **Alert** once restocked above threshold, and pushes an immediate SSE refresh so the Stock list, low-stock counters, and inventory asset totals update live across the workspace.
+
+**Blocked by:** 01: Clean Slate — Dead Code Removal, Stock Sheet & Commands Retirement, Minimal NPR Seed
+
+**Status:** done
+
+- [x] Attempting to create an **Inventory Item** whose name or SKU matches an existing item (case-insensitively, ignoring surrounding whitespace) is rejected server-side with `409 Conflict` and a clear error message in the UI; duplicate items can never appear in the Stock list.
+- [x] Adding a brand-new **Inventory Item** through the Stock UI saves all provided fields (name, category, unit, quantity, unit cost, selling price, reorder threshold) cleanly without breaking or returning random results.
+- [x] Every existing **Inventory Item** can be edited inline in the Stock view (name, unit, unit cost, selling price, quantity, category, reorder threshold) and persists cleanly to SQLite, preserving case-insensitive uniqueness on rename.
+- [x] Dropping an **Inventory Item** to or below its reorder threshold automatically creates an active low-stock **Alert**, and restocking it above threshold automatically resolves that **Alert**.
+- [x] Every create, edit, quick `+`/`-` stock adjustment, and delete triggers an immediate SSE refresh updating the Stock table, alerts strip, and Dashboard inventory metrics without a manual page reload.
+- [x] Backend HTTP tests verify duplicate name/SKU rejection, full update persistence, invalid input rejection, and low-stock **Alert** lifecycle against a fresh isolated SQLite database.

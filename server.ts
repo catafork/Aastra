@@ -1,33 +1,11 @@
 /**
- * ============================================================================
- * AASTRA Backend Server (Express + TypeScript)
- * ============================================================================
- *
- * ARCHITECTURE OVERVIEW FOR BACKEND DEVELOPERS:
- * - Runtime: Node.js + Express 4 (serves API routes under `/api/*` and mounts
- *   Vite middleware in development, or static `dist/` assets in production).
- * - Storage (SWAP THIS FOR PROD): Currently persists state atomically to
- *   `./data/aastra-store.json` so local/hackathon builds run with zero setup.
- *   TODO (Backend): Replace `loadDb()` / `saveDb()` with SQLite (better-sqlite3)
- *   or PostgreSQL (Drizzle / Prisma). Every table maps 1:1 to `DatabaseState`.
- * - Auth & Sessions:
- *   - Uses Node `crypto.scryptSync` + per-user random salt + `timingSafeEqual`.
- *   - Session tokens are 32-byte random values hashed with SHA-256 on disk.
- *   - Sent via `HttpOnly; Secure; SameSite=None; Partitioned` cookie AND
- *     returned in JSON for the frontend's in-memory `Authorization: Bearer`
- *     header (keeps embedded iframe sessions working reliably).
- *   TODO (Backend): Move sessions & auth rate limiting to Redis for horizontal
- *   scaling, and enforce HTTPS + stricter cookie policies on your target domain.
- * - Voice / AI Integration Point:
- *   - Currently, voice transcription runs client-side via Web Speech API and
- *     intent parsing runs deterministically in `src/utils/aastraEngine.ts`.
- *   TODO (Backend): Add `POST /api/voice/parse` to forward raw audio/transcripts
- *   to your local Whisper + LLM/parser model so all command logic executes on
- *   the business owner's local machine or private server.
- * ============================================================================
+ * Express serves the React site and authenticates the workspace API.
+ * Account/session data and party preferences live in the local JSON file.
+ * All stock, transactions and customer balances live in FastAPI's SQLite store.
  */
-
+import { createServer } from 'node:http';
 import express, { type Request, type Response, type NextFunction } from 'express';
+import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,10 +16,11 @@ dotenv.config();
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+const AASTRA_BACKEND_URL = (process.env.AASTRA_BACKEND_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
 
 // Data file path strictly confined inside `./data` to prevent path traversal.
 // TODO (Backend): Swap this path for `DATABASE_URL` when migrating to SQLite/Postgres.
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = path.resolve(process.env.AASTRA_DATA_DIR || 'data');
 const DB_FILE = path.resolve(DATA_DIR, 'aastra-store.json');
 if (!DB_FILE.startsWith(DATA_DIR + path.sep)) {
   throw new Error('Invalid database file path.');
@@ -76,6 +55,7 @@ const VALID_SOURCES = new Set(['Voice', 'Invoice OCR', 'Manual']);
 interface UserRecord {
   id: string;
   username: string;
+  isDemo?: boolean;
   passwordSalt: string;
   passwordHash: string;
   businessName: string;
@@ -99,6 +79,8 @@ interface InventoryRecord {
   sku: string;
   name: string;
   category: string;
+  unit?: string;
+  unitCost?: number;
   stock: number;
   reorderAt: number;
   unitPrice: number;
@@ -112,6 +94,10 @@ interface LedgerRecord {
   description: string;
   category: string;
   amount: number;
+  paidAmount?: number;
+  customerId?: string;
+  isPayment?: boolean;
+  items?: Array<{name: string; quantity: number; unit_price: number; total: number}>;
   source: string;
   partyName?: string; // Optional link to a Customer or Retailer name
   createdAt: number;
@@ -129,6 +115,9 @@ interface PartyRecord {
   role: 'Customer' | 'Retailer';
   phone: string;
   note: string;
+  balance?: number;
+  totalPaid?: number;
+  totalPurchases?: number;
   isFavorite: boolean;
   createdAt: string;
 }
@@ -163,7 +152,7 @@ function loadDb(): DatabaseState {
       parties: Array.isArray(parsed.parties) ? parsed.parties : [],
     };
   } catch {
-    return emptyDb();
+    throw new Error("Cannot read account data. Restore the store before restarting.");
   }
 }
 
@@ -275,18 +264,25 @@ function getRequestToken(req: Request): string | null {
   return cookies[SESSION_COOKIE] || null;
 }
 
-function setSessionCookie(res: Response, token: string): void {
+function isSecureRequest(req: Request): boolean {
+  return Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const attrs = isSecureRequest(req)
+    ? 'HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'HttpOnly; SameSite=Lax';
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; ${attrs}; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
   );
 }
 
-function clearSessionCookie(res: Response): void {
-  res.setHeader(
-    'Set-Cookie',
-    `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`
-  );
+function clearSessionCookie(req: Request, res: Response): void {
+  const attrs = isSecureRequest(req)
+    ? 'HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'HttpOnly; SameSite=Lax';
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; ${attrs}; Max-Age=0`);
 }
 
 function createSession(userId: string): string {
@@ -349,6 +345,13 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(403).json({ error: 'Request origin verification failed.' });
     return;
   }
+  // Announce committed changes to other open workspaces for this owner.
+  if (['POST', 'PATCH', 'DELETE'].includes(req.method) && !/\/(chat|upload|cancel)$/.test(req.originalUrl)) {
+    res.once('finish', () => {
+      if (res.statusCode >= 300) return;
+      for (const stream of streams.get(user.id) ?? []) stream.write('data: refresh\n\n');
+    });
+  }
   req.currentUser = user;
   req.currentTokenHash = tHash;
   next();
@@ -371,6 +374,113 @@ function checkAuthRateLimit(ip: string): boolean {
 
 const app = express();
 app.set('trust proxy', true);
+
+const streams = new Map<string, Set<Response>>();
+app.get('/api/workspace/events', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.currentUser!.id;
+  const group = streams.get(uid) ?? new Set<Response>();
+  group.add(res);
+  streams.set(uid, group);
+  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+  res.flushHeaders();
+  const keepAlive = setInterval(() => res.write(': ping\n\n'), 25000);
+  res.on('close', () => {
+    clearInterval(keepAlive);
+    group.delete(res);
+    if (!group.size) streams.delete(uid);
+  });
+});
+
+// Seed a default local demo account (`demo` / `aastra123`) if no accounts exist yet.
+if (db.users.length === 0) {
+  const demoSalt = crypto.randomBytes(16).toString('hex');
+  const demoNow = new Date().toISOString();
+  db.users.push({
+    id: safeId('biz'),
+    username: 'demo',
+    isDemo: true,
+    passwordSalt: demoSalt,
+    passwordHash: hashPassword('aastra123', demoSalt),
+    businessName: 'Himalayan Factory Operations',
+    ownerName: 'AASTRA Demo Owner',
+    businessType: 'Wholesale Distributor',
+    email: 'demo@aastra.local',
+    createdAt: demoNow,
+    updatedAt: demoNow,
+  });
+  saveDb(db);
+}
+
+// ============================================================================
+// PYTHON AASTRA BACKEND REVERSE PROXY (`/api/aastra/*` -> `AASTRA_BACKEND_URL/*`)
+// Registered BEFORE express.json() so multipart bill uploads stream cleanly.
+// ============================================================================
+const demoId = db.users.find(u => u.isDemo || (u.username === 'demo' && u.email === 'demo@aastra.local'))?.id;
+
+function backendFetch(uid: string, url: string, options: RequestInit = {}) {
+  const headers = new Headers(options.headers);
+  if (uid !== demoId) headers.set('x-aastra-workspace', hashToken(uid));
+  return fetch(url, { ...options, headers });
+}
+
+app.use('/api/aastra', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const targetPath = req.originalUrl.replace(/^\/api\/aastra/, '') || '/';
+  const uid = req.currentUser!.id;
+  if (!/^\/api\/(?:chat|bills\/upload|actions\/\d+\/(?:confirm|cancel)|demo\/reset)$/.test(targetPath)
+      || (targetPath === '/api/demo/reset' && uid !== demoId)) {
+    res.status(403).json({error: 'Unsupported workspace action.'});
+    return;
+  }
+  const targetUrl = `${AASTRA_BACKEND_URL}${targetPath}`;
+  try {
+    const forwardHeaders: Record<string, string> = {};
+    if (typeof req.headers['content-type'] === 'string') {
+      forwardHeaders['content-type'] = req.headers['content-type'];
+    }
+    if (typeof req.headers.accept === 'string') {
+      forwardHeaders.accept = req.headers.accept;
+    }
+
+    let bodyBuffer: Buffer | undefined;
+    if (!['GET', 'HEAD'].includes(req.method.toUpperCase())) {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > 12 * 1024 * 1024) {
+          res.status(413).json({error: 'Upload exceeds 12 MB.'});
+          return;
+        }
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      if (chunks.length > 0) {
+        bodyBuffer = Buffer.concat(chunks);
+      }
+    }
+
+    const upstream = await backendFetch(uid, targetUrl, {
+      method: req.method,
+      headers: forwardHeaders,
+      body: bodyBuffer ? new Uint8Array(bodyBuffer) : undefined,
+    });
+
+    const contentType = upstream.headers.get('content-type') || 'application/json';
+    const responseBuffer = Buffer.from(await upstream.arrayBuffer());
+    if (upstream.ok && targetPath === '/api/demo/reset') {
+      db.parties = db.parties.filter(p => p.ownerId !== uid);
+      saveDb(db);
+    }
+    res.status(upstream.status).setHeader('content-type', contentType).send(responseBuffer);
+  } catch {
+    res.status(502).json({
+      error: 'aastra_backend_unreachable',
+      detail: 'AASTRA Python backend is not reachable on ' + AASTRA_BACKEND_URL,
+      hud_state: 'alert',
+      tts_text: 'AASTRA backend is currently offline. Please start the Python server.',
+    });
+  }
+});
+
 app.use(express.json({ limit: '256kb' }));
 
 // ============================================================================
@@ -434,7 +544,7 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
   saveDb(db);
 
   const token = createSession(user.id);
-  setSessionCookie(res, token);
+  setSessionCookie(req, res, token);
   res.status(201).json({ token, profile: toPublicProfile(user) });
 });
 
@@ -456,7 +566,7 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     return;
   }
   const token = createSession(user.id);
-  setSessionCookie(res, token);
+  setSessionCookie(req, res, token);
   res.json({ token, profile: toPublicProfile(user) });
 });
 
@@ -468,7 +578,7 @@ app.post('/api/auth/logout', (req: AuthedRequest, res: Response) => {
     db.sessions = db.sessions.filter((s) => s.tokenHash !== tHash);
     saveDb(db);
   }
-  clearSessionCookie(res);
+  clearSessionCookie(req, res);
   res.json({ ok: true });
 });
 
@@ -532,27 +642,275 @@ app.patch('/api/profile', requireAuth, (req: AuthedRequest, res: Response) => {
 // ============================================================================
 
 /**
- * Returns all records scoped to the logged-in business owner.
- * TODO (Backend): Add pagination / date-range filters (`?from=&to=`) once
- * ledger tables grow large.
+ * Fetch live workspace data from the Python AASTRA backend (SQLite) and map it
+ * into the website's inventory, ledger, parties, and live intelligence structure.
  */
-app.get('/api/workspace', requireAuth, (req: AuthedRequest, res: Response) => {
+async function fetchLiveAastraWorkspace(uid: string) {
+  const [healthRes, invRes, txRes, custRes, alertsRes, pulseRes, loanRes] = await Promise.all([
+    backendFetch(uid, `${AASTRA_BACKEND_URL}/health`),
+    backendFetch(uid, `${AASTRA_BACKEND_URL}/api/inventory`),
+    backendFetch(uid, `${AASTRA_BACKEND_URL}/api/transactions`),
+    backendFetch(uid, `${AASTRA_BACKEND_URL}/api/customers`),
+    backendFetch(uid, `${AASTRA_BACKEND_URL}/api/alerts`),
+    backendFetch(uid, `${AASTRA_BACKEND_URL}/api/suggestions`),
+    backendFetch(uid, `${AASTRA_BACKEND_URL}/api/finance/loan-readiness`),
+  ]);
+
+  if (!healthRes.ok || !invRes.ok || !txRes.ok || !custRes.ok) {
+    throw new Error('AASTRA backend returned non-OK status');
+  }
+
+  const health = (await healthRes.json()) as Record<string, unknown>;
+  const invData = (await invRes.json()) as {
+    summary: Record<string, unknown>;
+    categories: Array<{
+      items: Array<{
+        id: number;
+        sku: string;
+        name: string;
+        category: string;
+        quantity: number;
+        unit_cost: number;
+        unit: string;
+        reorder_threshold: number;
+        selling_price: number;
+        supplier_name: string;
+        supplier_contact: string;
+      }>;
+    }>;
+  };
+  const txData = (await txRes.json()) as {
+    transactions: Array<{
+      id: number;
+      type: string;
+      vendor_or_customer: string;
+      payment_status: string;
+      total_amount: number;
+      bill_number: string | null;
+      bill_date: string | null;
+      audit_status: string;
+      audit_notes: string;
+      customer_id: number | null;
+      paid_amount: number;
+      items: Array<{ name: string; quantity: number; unit_price: number; total: number }>;
+      created_at: string;
+    }>;
+  };
+  const custData = (await custRes.json()) as {
+    summary: Record<string, unknown>;
+    customers: Array<{
+      id: number;
+      name: string;
+      phone: string;
+      address: string;
+      total_paid: number;
+      total_purchases: number;
+      udharo_balance: number;
+      notes: string;
+      created_at: string;
+    }>;
+  };
+  const alertsData = alertsRes.ok ? ((await alertsRes.json()) as Record<string, unknown>) : null;
+  const pulseData = pulseRes.ok ? ((await pulseRes.json()) as Record<string, unknown>) : null;
+  const loanData = loanRes.ok ? ((await loanRes.json()) as Record<string, unknown>) : null;
+
+  const flatItems = invData.categories.flatMap((cat) => cat.items);
+  const inventory: InventoryRecord[] = flatItems.map((item) => ({
+    id: `aastra-inv-${item.id}`,
+    ownerId: uid,
+    sku: item.sku,
+    name: item.name,
+    category: item.category,
+    stock: item.quantity,
+    unitCost: item.unit_cost,
+    unit: item.unit,
+    reorderAt: item.reorder_threshold,
+    unitPrice: item.selling_price,
+    supplier: item.supplier_name,
+  }));
+
+  const mapTxCategory = (txType: string, auditNotes: string): string => {
+    if (auditNotes.startsWith('[Sales Return]')) return 'Sales Return';
+    if (auditNotes.startsWith('[Purchase Return]')) return 'Purchase Return';
+    if (auditNotes.startsWith('[Other Income]')) return 'Other Income';
+    if (txType === 'sale') return 'Sale';
+    if (txType === 'purchase') return 'Purchase';
+    if (txType === 'expense') return 'Expense';
+    return 'Other Income';
+  };
+
+  const ledger: LedgerRecord[] = txData.transactions.map((tx) => {
+    const firstItem = tx.items[0]
+      ? tx.items[0].quantity === 1
+        ? tx.items[0].name
+        : `${tx.items[0].quantity} × ${tx.items[0].name}`
+      : tx.type === 'customer_payment' ? 'Udharo payment' : tx.audit_notes || tx.type;
+    const statusTag =
+      tx.audit_status === 'flagged'
+        ? ' [Flagged Bill]'
+        : tx.payment_status === 'udharo'
+          ? ' [Udharo]'
+          : tx.payment_status === 'partial'
+            ? ' [Partial Udharo]'
+            : '';
+    const refTag = tx.bill_number ? ` (${tx.bill_number})` : '';
+    const inferredSource = tx.audit_notes.includes('(Source: Manual)')
+      ? 'Manual'
+      : tx.audit_notes.includes('(Source: Invoice OCR)') || (tx.type === 'purchase' && tx.bill_number)
+        ? 'Invoice OCR'
+        : 'AASTRA';
+    return {
+      id: `aastra-tx-${tx.id}`,
+      ownerId: uid,
+      date: tx.bill_date || new Date(tx.created_at).toLocaleDateString('sv-SE', { timeZone: 'Asia/Kathmandu' }),
+      description: `${firstItem}${refTag}${statusTag}`,
+      category: mapTxCategory(tx.type, tx.audit_notes || ''),
+      amount: tx.total_amount,
+      paidAmount: tx.paid_amount,
+      items: tx.items,
+      isPayment: tx.type === 'customer_payment' && !tx.audit_notes.startsWith('['),
+      customerId: tx.customer_id ? `aastra-cust-${tx.customer_id}` : undefined,
+      source: inferredSource,
+      partyName: tx.vendor_or_customer,
+      createdAt: Date.parse(tx.created_at) || Date.now(),
+    };
+  });
+
+  // Preserve any local favorite stars keyed by lowercase party name.
+  const localPartyByName = new Map(
+    db.parties
+      .filter((p) => p.ownerId === uid)
+      .map((p) => [p.name.toLowerCase(), p])
+  );
+
+  const parties: PartyRecord[] = custData.customers.map((c) => {
+    const udharoLabel =
+      c.udharo_balance > 0
+        ? `Udharo: Rs. ${c.udharo_balance.toLocaleString('en-IN')}`
+        : 'Udharo settled';
+    const localPref = localPartyByName.get(c.name.toLowerCase());
+    return {
+      id: `aastra-cust-${c.id}`,
+      ownerId: uid,
+      name: c.name,
+      role: 'Customer',
+      phone: c.phone,
+      balance: c.udharo_balance,
+      totalPaid: c.total_paid,
+      totalPurchases: c.total_purchases,
+      note: c.notes ? `${udharoLabel} · ${c.notes}` : udharoLabel,
+      isFavorite: localPref ? localPref.isFavorite : c.name.toLowerCase() === 'ramesh',
+      createdAt: c.created_at,
+    };
+  });
+
+  const seenSuppliers = new Set(parties.map(p => p.name.toLowerCase()));
+  for (const item of flatItems) {
+    const key = item.supplier_name.toLowerCase();
+    if (!item.supplier_name || key === 'local supplier' || seenSuppliers.has(key)) continue;
+    seenSuppliers.add(key);
+    const localPref = localPartyByName.get(key);
+    parties.push({
+      id: `aastra-sup-${encodeURIComponent(key)}`,
+      ownerId: uid,
+      name: item.supplier_name,
+      role: 'Retailer',
+      phone: item.supplier_contact,
+      note: `Supplier · ${item.category}`,
+      isFavorite: Boolean(localPref?.isFavorite),
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  for (const tx of ledger) {
+    const key = tx.partyName?.toLowerCase();
+    if (!key || seenSuppliers.has(key) || !['Purchase', 'Purchase Return'].includes(tx.category)) continue;
+    seenSuppliers.add(key);
+    const pref = localPartyByName.get(key);
+    parties.push({ id: `aastra-sup-${encodeURIComponent(key)}`, ownerId: uid, name: tx.partyName!,
+      role: 'Retailer', phone: pref?.phone || '', note: pref?.note || 'Supplier',
+      isFavorite: Boolean(pref?.isFavorite), createdAt: tx.date });
+  }
+  // Also include any user-added Retailer contacts that do not yet have inventory items.
+  for (const local of db.parties.filter((p) => p.ownerId === uid && p.role === 'Retailer')) {
+    if (!seenSuppliers.has(local.name.toLowerCase())) {
+      parties.push(local);
+    }
+  }
+
+  return {
+    inventory,
+    ledger,
+    parties,
+    aastra: {
+      connected: true,
+      demo: uid === demoId,
+      health,
+      alerts: alertsData,
+      suggestions: pulseData,
+      loanReadiness: loanData,
+      customersSummary: custData.summary,
+    },
+  };
+}
+
+/**
+ * Returns all records scoped to the logged-in business owner, backed live by the
+ * Python AASTRA SQLite backend whenever it is running.
+ */
+app.get('/api/workspace', requireAuth, async (req: AuthedRequest, res: Response) => {
   const uid = req.currentUser!.id;
-  const inventory = db.inventory.filter((item) => item.ownerId === uid);
-  const ledger = db.ledger
-    .filter((entry) => entry.ownerId === uid)
-    .sort((a, b) => b.createdAt - a.createdAt);
-  const parties = db.parties
-    .filter((party) => party.ownerId === uid)
-    .sort((a, b) => Number(b.isFavorite) - Number(a.isFavorite) || a.name.localeCompare(b.name));
-  res.json({ inventory, ledger, parties });
+  try {
+    const live = await fetchLiveAastraWorkspace(uid);
+    res.json(live);
+    return;
+  } catch {
+    res.status(503).json({error: 'Live workspace unavailable. Check the Python backend and refresh.'});
+  }
 });
 
-// ============================================================================
-// LEDGER CRUD
-// ============================================================================
+function mapLedgerCategoryToAastraType(category: string): 'sale' | 'purchase' | 'expense' | 'customer_payment' {
+  if (category === 'Sale') return 'sale';
+  if (category === 'Purchase') return 'purchase';
+  if (category === 'Sales Return' || category === 'Expense') return 'expense';
+  return 'customer_payment'; // Purchase Return / Other Income
+}
 
-app.post('/api/ledger', requireAuth, (req: AuthedRequest, res: Response) => {
+function upsertLocalFavoritePref(
+  uid: string,
+  name: string,
+  role: 'Customer' | 'Retailer',
+  isFavorite: boolean,
+  phone = '',
+  note = ''
+): PartyRecord {
+  const existing = db.parties.find(
+    (p) => p.ownerId === uid && p.name.toLowerCase() === name.toLowerCase()
+  );
+  if (existing) {
+    existing.isFavorite = isFavorite;
+    if (phone) existing.phone = phone;
+    if (note) existing.note = note;
+    existing.role = role;
+    saveDb(db);
+    return existing;
+  }
+  const created: PartyRecord = {
+    id: safeId('pty'),
+    ownerId: uid,
+    name,
+    role,
+    phone,
+    note,
+    isFavorite,
+    createdAt: new Date().toISOString(),
+  };
+  db.parties.push(created);
+  saveDb(db);
+  return created;
+}
+
+app.post('/api/ledger', requireAuth, async (req: AuthedRequest, res: Response) => {
   const uid = req.currentUser!.id;
   const description = clampText(req.body?.description, 200);
   const category = clampText(req.body?.category, 40);
@@ -560,10 +918,9 @@ app.post('/api/ledger', requireAuth, (req: AuthedRequest, res: Response) => {
   const sourceRaw = clampText(req.body?.source, 30);
   const source = VALID_SOURCES.has(sourceRaw) ? sourceRaw : 'Manual';
   const partyName = clampText(req.body?.partyName, 80);
-  const partyRoleRaw = clampText(req.body?.partyRole, 20);
   const dateLabel =
     clampText(req.body?.date, 30) ||
-    new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+    new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Kathmandu' });
 
   if (description.length < 2) {
     res.status(400).json({ error: 'Enter a description (at least 2 characters).' });
@@ -578,69 +935,91 @@ app.post('/api/ledger', requireAuth, (req: AuthedRequest, res: Response) => {
     return;
   }
 
-  const record: LedgerRecord = {
-    id: safeId('tx'),
-    ownerId: uid,
-    date: dateLabel,
-    description,
-    category,
-    amount,
-    source,
-    ...(partyName ? { partyName } : {}),
-    createdAt: Date.now(),
-  };
-  db.ledger.push(record);
-
-  // Auto-create Party record if a named Customer/Retailer was spoken or entered
-  // so the owner can immediately star them as a Favorite.
-  let upsertedParty: PartyRecord | null = null;
-  if (partyName.length >= 2) {
-    const existing = db.parties.find(
-      (p) => p.ownerId === uid && p.name.toLowerCase() === partyName.toLowerCase()
-    );
-    if (!existing) {
-      const inferredRole: 'Customer' | 'Retailer' = VALID_PARTY_ROLES.has(partyRoleRaw)
-        ? (partyRoleRaw as 'Customer' | 'Retailer')
-        : category === 'Purchase' || category === 'Purchase Return'
-          ? 'Retailer'
-          : 'Customer';
-      upsertedParty = {
-        id: safeId('pty'),
-        ownerId: uid,
-        name: partyName,
-        role: inferredRole,
-        phone: '',
-        note: 'Added from ledger entry',
-        isFavorite: false,
-        createdAt: new Date().toISOString(),
+  try {
+    const aastraType = mapLedgerCategoryToAastraType(category);
+    const upstream = await backendFetch(uid, `${AASTRA_BACKEND_URL}/api/transactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: aastraType,
+        vendor_or_customer: partyName || (aastraType === 'sale' ? 'Walk-in Customer' : 'Direct Vendor'),
+        description,
+        amount,
+        inventory_id: req.body?.inventoryId?.replace(/^aastra-inv-/, ''),
+        quantity: req.body?.quantity ?? 1,
+        payment_status: req.body?.paymentStatus || 'paid',
+        paid_amount: req.body?.paidAmount,
+        bill_date: /^\d{4}-\d{2}-\d{2}$/.test(dateLabel)
+          ? dateLabel
+          : new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Kathmandu' }),
+        category_label: category,
+        source,
+      }),
+    });
+    if (upstream.ok) {
+      const tx = (await upstream.json()) as {
+        id: number;
+        vendor_or_customer: string;
+        total_amount: number;
+        bill_date: string | null;
+        created_at: string;
       };
-      db.parties.push(upsertedParty);
+      const entry: LedgerRecord = {
+        id: `aastra-tx-${tx.id}`,
+        ownerId: uid,
+        date: tx.bill_date || new Date(tx.created_at).toLocaleDateString('sv-SE', { timeZone: 'Asia/Kathmandu' }),
+        description,
+        category,
+        amount: tx.total_amount,
+        source,
+        partyName: tx.vendor_or_customer,
+        createdAt: Date.parse(tx.created_at) || Date.now(),
+      };
+      res.status(201).json({ entry, party: null });
+      return;
+    }
+    const failure = await upstream.json().catch(() => ({})) as {detail?: string};
+    res.status(upstream.status).json({error: failure.detail || 'Check the entry and try again.'});
+  } catch {
+    res.status(502).json({error: 'Cannot reach the live workspace. Refresh before retrying.'});
+  }
+});
+
+app.delete('/api/ledger/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const uid = req.currentUser!.id;
+  const id = String(req.params.id || '');
+  if (id.startsWith('aastra-tx-')) {
+    const numId = Number.parseInt(id.slice('aastra-tx-'.length), 10);
+    if (!Number.isFinite(numId)) {
+      res.status(400).json({ error: 'Invalid transaction ID.' });
+      return;
+    }
+    try {
+      const upstream = await backendFetch(uid, `${AASTRA_BACKEND_URL}/api/transactions/${numId}`, {
+        method: 'DELETE',
+      });
+      if (!upstream.ok) {
+        const err = (await upstream.json().catch(() => ({}))) as { detail?: string };
+        res.status(upstream.status).json({ error: err.detail || 'Could not delete entry.' });
+        return;
+      }
+      res.json({ ok: true });
+      return;
+    } catch {
+      res.status(502).json({ error: 'AASTRA backend is unreachable.' });
+      return;
     }
   }
 
-  saveDb(db);
-  res.status(201).json({ entry: record, party: upsertedParty });
-});
-
-app.delete('/api/ledger/:id', requireAuth, (req: AuthedRequest, res: Response) => {
-  const uid = req.currentUser!.id;
-  const id = String(req.params.id || '');
-  const idx = db.ledger.findIndex((r) => r.id === id && r.ownerId === uid);
-  if (idx === -1) {
-    res.status(404).json({ error: 'Entry not found.' });
-    return;
-  }
-  db.ledger.splice(idx, 1);
-  saveDb(db);
-  res.json({ ok: true });
+  res.status(404).json({ error: 'Unknown record. Refresh the workspace.' });
 });
 
 // ============================================================================
 // PARTIES (CUSTOMERS & RETAILERS WITH FAVORITE TAG)
 // ============================================================================
 
-/** Create a new Customer or Retailer contact (or return existing if duplicate name). */
-app.post('/api/parties', requireAuth, (req: AuthedRequest, res: Response) => {
+/** Create a new Customer or Retailer contact (synced with SQLite Customers Space). */
+app.post('/api/parties', requireAuth, async (req: AuthedRequest, res: Response) => {
   const uid = req.currentUser!.id;
   const name = clampText(req.body?.name, 80);
   const roleRaw = clampText(req.body?.role, 20);
@@ -656,38 +1035,143 @@ app.post('/api/parties', requireAuth, (req: AuthedRequest, res: Response) => {
     return;
   }
 
-  const existing = db.parties.find(
-    (p) => p.ownerId === uid && p.name.toLowerCase() === name.toLowerCase()
-  );
-  if (existing) {
-    if (req.body?.isFavorite !== undefined) existing.isFavorite = isFavorite;
-    if (phone) existing.phone = phone;
-    if (note) existing.note = note;
-    existing.role = role;
-    saveDb(db);
-    res.json({ party: existing });
-    return;
+  if (role === 'Customer') {
+    try {
+      const upstream = await backendFetch(uid, `${AASTRA_BACKEND_URL}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, phone, notes: note }),
+      });
+      if (upstream.ok) {
+        const cust = (await upstream.json()) as {
+          id: number;
+          name: string;
+          phone: string;
+          udharo_balance: number;
+          notes: string;
+          created_at: string;
+        };
+        if (req.body?.isFavorite !== undefined) {
+          upsertLocalFavoritePref(uid, cust.name, 'Customer', isFavorite, cust.phone, cust.notes);
+        }
+        const udharoLabel =
+          cust.udharo_balance > 0
+            ? `Udharo: Rs. ${cust.udharo_balance.toLocaleString('en-IN')}`
+            : 'Udharo settled';
+        res.status(201).json({
+          party: {
+            id: `aastra-cust-${cust.id}`,
+            ownerId: uid,
+            name: cust.name,
+            role: 'Customer' as const,
+            phone: cust.phone,
+            note: cust.notes ? `${udharoLabel} · ${cust.notes}` : udharoLabel,
+            isFavorite,
+            createdAt: cust.created_at,
+          },
+        });
+        return;
+      }
+      res.status(upstream.status).json({error: 'Check customer details.'});
+      return;
+    } catch {
+      res.status(502).json({error: 'Cannot reach the live workspace.'});
+      return;
+    }
   }
 
-  const party: PartyRecord = {
-    id: safeId('pty'),
-    ownerId: uid,
-    name,
-    role,
-    phone,
-    note,
-    isFavorite,
-    createdAt: new Date().toISOString(),
-  };
-  db.parties.push(party);
-  saveDb(db);
-  res.status(201).json({ party });
+  const saved = upsertLocalFavoritePref(uid, name, role, isFavorite, phone, note);
+  res.status(201).json({ party: saved });
 });
 
 /** Toggle favorite star or update customer/retailer details. */
-app.patch('/api/parties/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+app.patch('/api/parties/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
   const uid = req.currentUser!.id;
   const id = String(req.params.id || '');
+
+  if (id.startsWith('aastra-cust-')) {
+    const numId = Number.parseInt(id.slice('aastra-cust-'.length), 10);
+    try {
+      const detailRes = await backendFetch(uid, `${AASTRA_BACKEND_URL}/api/customers/${numId}`);
+      if (!detailRes.ok) {
+        res.status(404).json({ error: 'Customer not found.' });
+        return;
+      }
+      const detail = (await detailRes.json()) as {
+        customer: {
+          id: number;
+          name: string;
+          phone: string;
+          udharo_balance: number;
+          notes: string;
+          created_at: string;
+        };
+      };
+      let cust = detail.customer;
+      const patchBody: Record<string, string> = {};
+      if (typeof req.body?.name === 'string' && clampText(req.body.name, 80).length >= 2) {
+        patchBody.name = clampText(req.body.name, 80);
+      }
+      if (typeof req.body?.phone === 'string') patchBody.phone = clampText(req.body.phone, 24);
+      if (typeof req.body?.note === 'string') patchBody.notes = clampText(req.body.note, 160);
+      if (Object.keys(patchBody).length > 0) {
+        const updRes = await backendFetch(uid, `${AASTRA_BACKEND_URL}/api/customers/${numId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patchBody),
+        });
+        if (!updRes.ok) {
+          res.status(updRes.status).json({error: 'Could not update customer.'});
+          return;
+        }
+        cust = (await updRes.json()) as typeof cust;
+      }
+      const nextFav =
+        typeof req.body?.isFavorite === 'boolean'
+          ? req.body.isFavorite
+          : Boolean(
+              db.parties.find(
+                (p) => p.ownerId === uid && p.name.toLowerCase() === cust.name.toLowerCase()
+              )?.isFavorite
+            );
+      upsertLocalFavoritePref(uid, cust.name, 'Customer', nextFav, cust.phone, cust.notes);
+      const udharoLabel =
+        cust.udharo_balance > 0
+          ? `Udharo: Rs. ${cust.udharo_balance.toLocaleString('en-IN')}`
+          : 'Udharo settled';
+      res.json({
+        party: {
+          id,
+          ownerId: uid,
+          name: cust.name,
+          role: 'Customer',
+          phone: cust.phone,
+          note: cust.notes ? `${udharoLabel} · ${cust.notes}` : udharoLabel,
+          isFavorite: nextFav,
+          createdAt: cust.created_at,
+        },
+      });
+      return;
+    } catch {
+      res.status(502).json({ error: 'AASTRA backend is unreachable.' });
+      return;
+    }
+  }
+
+  if (id.startsWith('aastra-sup-')) {
+    const supKey = decodeURIComponent(id.slice('aastra-sup-'.length));
+    const displayName = clampText(req.body?.name, 80) || supKey;
+    const nextFav = typeof req.body?.isFavorite === 'boolean' ? req.body.isFavorite : true;
+    const saved = upsertLocalFavoritePref(uid, displayName, 'Retailer', nextFav);
+    res.json({
+      party: {
+        ...saved,
+        id,
+      },
+    });
+    return;
+  }
+
   const party = db.parties.find((p) => p.id === id && p.ownerId === uid);
   if (!party) {
     res.status(404).json({ error: 'Contact not found.' });
@@ -712,9 +1196,37 @@ app.patch('/api/parties/:id', requireAuth, (req: AuthedRequest, res: Response) =
   res.json({ party });
 });
 
-app.delete('/api/parties/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+app.delete('/api/parties/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
   const uid = req.currentUser!.id;
   const id = String(req.params.id || '');
+
+  if (id.startsWith('aastra-cust-')) {
+    const numId = Number.parseInt(id.slice('aastra-cust-'.length), 10);
+    try {
+      const upstream = await backendFetch(uid, `${AASTRA_BACKEND_URL}/api/customers/${numId}`, {
+        method: 'DELETE',
+      });
+      if (!upstream.ok) {
+        const err = (await upstream.json().catch(() => ({}))) as { detail?: string };
+        res.status(upstream.status).json({ error: err.detail || 'Could not delete customer.' });
+        return;
+      }
+      res.json({ ok: true });
+      return;
+    } catch {
+      res.status(502).json({ error: 'AASTRA backend is unreachable.' });
+      return;
+    }
+  }
+
+  if (id.startsWith('aastra-sup-')) {
+
+    res.status(400).json({
+      error: 'Suppliers linked to inventory or purchases stay listed while those records exist.',
+    });
+    return;
+  }
+
   const idx = db.parties.findIndex((p) => p.id === id && p.ownerId === uid);
   if (idx === -1) {
     res.status(404).json({ error: 'Contact not found.' });
@@ -726,264 +1238,364 @@ app.delete('/api/parties/:id', requireAuth, (req: AuthedRequest, res: Response) 
 });
 
 // ============================================================================
-// INVENTORY CRUD
+// INVENTORY CRUD (Writes directly to Python SQLite when AASTRA is connected)
 // ============================================================================
 
-app.post('/api/inventory', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/inventory', requireAuth, async (req: AuthedRequest, res: Response) => {
   const uid = req.currentUser!.id;
   const name = clampText(req.body?.name, 120);
   const rawSku = clampText(req.body?.sku, 32)
     .toUpperCase()
     .replace(/\s+/g, '-')
     .replace(/[^A-Z0-9_-]/g, '');
-  const sku = SKU_RE.test(rawSku)
-    ? rawSku
-    : `SKU-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  if (req.body?.sku && !SKU_RE.test(rawSku)) {
+    res.status(400).json({error: 'Use 2–32 letters, numbers, dashes or underscores for the SKU.'});
+    return;
+  }
   const category = clampText(req.body?.category, 50) || 'General';
+  const unit = clampText(req.body?.unit, 24) || 'units';
   const supplier = clampText(req.body?.supplier, 100) || 'Local Supplier';
   const stock = clampNumber(req.body?.stock ?? 0, 0, 1_000_000);
   const reorderAt = clampNumber(req.body?.reorderAt ?? 5, 0, 1_000_000);
+  const unitCost = clampNumber(req.body?.unitCost ?? 0, 0, 100_000_000);
   const unitPrice = clampNumber(req.body?.unitPrice ?? 0, 0, 100_000_000);
 
   if (name.length < 2) {
-    res.status(400).json({ error: 'Enter a product name.' });
+    res.status(400).json({ error: 'Enter a product name (at least 2 characters).' });
     return;
   }
-  if (stock === null || reorderAt === null || unitPrice === null) {
-    res.status(400).json({ error: 'Enter valid numeric stock and price values.' });
+  if (stock === null || reorderAt === null || unitCost === null || unitPrice === null) {
+    res.status(400).json({ error: 'Enter valid non-negative quantity, cost, price, and reorder values.' });
     return;
   }
 
-  const record: InventoryRecord = {
-    id: safeId('inv'),
-    ownerId: uid,
-    sku,
-    name,
-    category,
-    stock: Math.round(stock),
-    reorderAt: Math.round(reorderAt),
-    unitPrice,
-    supplier,
+  try {
+    const upstream = await backendFetch(uid, `${AASTRA_BACKEND_URL}/api/inventory`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        sku: rawSku || '',
+        category,
+        quantity: stock,
+        unit,
+        unit_cost: unitCost,
+        reorder_threshold: reorderAt,
+        selling_price: unitPrice,
+        supplier_name: supplier,
+      }),
+    });
+    if (upstream.ok) {
+      const created = (await upstream.json()) as {
+        id: number;
+        sku: string;
+        name: string;
+        category: string;
+        quantity: number;
+        unit_cost: number;
+        unit: string;
+        reorder_threshold: number;
+        selling_price: number;
+        supplier_name: string;
+      };
+      res.status(201).json({
+        item: {
+          id: `aastra-inv-${created.id}`,
+          ownerId: uid,
+          sku: created.sku,
+          name: created.name,
+          category: created.category,
+          stock: created.quantity,
+          unit: created.unit,
+          unitCost: created.unit_cost,
+          reorderAt: created.reorder_threshold,
+          unitPrice: created.selling_price,
+          supplier: created.supplier_name,
+        },
+      });
+      return;
+    }
+    const failure = await upstream.json().catch(() => ({})) as {detail?: string};
+    res.status(upstream.status).json({error: failure.detail || 'Check the entry and try again.'});
+  } catch {
+    res.status(502).json({error: 'Cannot reach the live workspace. Refresh before retrying.'});
+  }
+});
+
+app.patch('/api/inventory/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const uid = req.currentUser!.id;
+  const id = String(req.params.id || '');
+  const body = req.body ?? {};
+  const payload: Record<string, unknown> = {};
+
+  if (body.name !== undefined) {
+    const name = clampText(body.name, 120);
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Item name must be at least 2 characters.' });
+      return;
+    }
+    payload.name = name;
+  }
+  if (body.sku !== undefined) {
+    const sku = clampText(body.sku, 32)
+      .toUpperCase()
+      .replace(/\s+/g, '-')
+      .replace(/[^A-Z0-9_-]/g, '');
+    if (!SKU_RE.test(sku)) {
+      res.status(400).json({ error: 'Use 2–32 letters, numbers, dashes or underscores for the SKU.' });
+      return;
+    }
+    payload.sku = sku;
+  }
+  if (body.category !== undefined) {
+    const category = clampText(body.category, 50);
+    if (!category) {
+      res.status(400).json({ error: 'Category cannot be blank.' });
+      return;
+    }
+    payload.category = category;
+  }
+  if (body.unit !== undefined) {
+    const unit = clampText(body.unit, 24);
+    if (!unit) {
+      res.status(400).json({ error: 'Unit cannot be blank.' });
+      return;
+    }
+    payload.unit = unit;
+  }
+  if (body.stock !== undefined) {
+    const stock = clampNumber(body.stock, 0, 1_000_000);
+    if (stock === null) {
+      res.status(400).json({ error: 'Stock must be a non-negative number.' });
+      return;
+    }
+    payload.quantity = stock;
+  }
+  if (body.expectedStock !== undefined) {
+    const expected = clampNumber(body.expectedStock, 0, 1_000_000);
+    if (expected === null) {
+      res.status(400).json({ error: 'Expected stock must be a non-negative number.' });
+      return;
+    }
+    payload.expected_quantity = expected;
+  }
+  if (body.unitCost !== undefined) {
+    const unitCost = clampNumber(body.unitCost, 0, 100_000_000);
+    if (unitCost === null) {
+      res.status(400).json({ error: 'Unit cost must be a non-negative number.' });
+      return;
+    }
+    payload.unit_cost = unitCost;
+  }
+  if (body.unitPrice !== undefined) {
+    const unitPrice = clampNumber(body.unitPrice, 0, 100_000_000);
+    if (unitPrice === null) {
+      res.status(400).json({ error: 'Selling price must be a non-negative number.' });
+      return;
+    }
+    payload.selling_price = unitPrice;
+  }
+  if (body.reorderAt !== undefined) {
+    const reorderAt = clampNumber(body.reorderAt, 0, 1_000_000);
+    if (reorderAt === null) {
+      res.status(400).json({ error: 'Reorder threshold must be a non-negative number.' });
+      return;
+    }
+    payload.reorder_threshold = reorderAt;
+  }
+  if (body.supplier !== undefined) {
+    const supplier = clampText(body.supplier, 100);
+    if (supplier) payload.supplier_name = supplier;
+  }
+
+  if (Object.keys(payload).length === 0) {
+    res.status(400).json({ error: 'Provide at least one field to update.' });
+    return;
+  }
+
+  if (id.startsWith('aastra-inv-')) {
+    const numId = Number.parseInt(id.slice('aastra-inv-'.length), 10);
+    try {
+      const upstream = await backendFetch(uid, `${AASTRA_BACKEND_URL}/api/inventory/${numId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!upstream.ok) {
+        const err = (await upstream.json().catch(() => ({}))) as { detail?: string };
+        res.status(upstream.status).json({ error: err.detail || 'Could not update inventory item.' });
+        return;
+      }
+      const updated = (await upstream.json()) as {
+        id: number;
+        sku: string;
+        name: string;
+        category: string;
+        quantity: number;
+        unit_cost: number;
+        unit: string;
+        reorder_threshold: number;
+        selling_price: number;
+        supplier_name: string;
+      };
+      res.json({
+        item: {
+          id,
+          ownerId: uid,
+          sku: updated.sku,
+          name: updated.name,
+          category: updated.category,
+          stock: updated.quantity,
+          unit: updated.unit,
+          unitCost: updated.unit_cost,
+          reorderAt: updated.reorder_threshold,
+          unitPrice: updated.selling_price,
+          supplier: updated.supplier_name,
+        },
+      });
+      return;
+    } catch {
+      res.status(502).json({ error: 'AASTRA backend is unreachable.' });
+      return;
+    }
+  }
+
+  res.status(404).json({ error: 'Unknown record. Refresh the workspace.' });
+});
+
+app.delete('/api/inventory/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const uid = req.currentUser!.id;
+  const id = String(req.params.id || '');
+
+  if (id.startsWith('aastra-inv-')) {
+    const numId = Number.parseInt(id.slice('aastra-inv-'.length), 10);
+    try {
+      const upstream = await backendFetch(uid, `${AASTRA_BACKEND_URL}/api/inventory/${numId}`, {
+        method: 'DELETE',
+      });
+      if (!upstream.ok) {
+        const err = (await upstream.json().catch(() => ({}))) as { detail?: string };
+        res.status(upstream.status).json({ error: err.detail || 'Could not delete item.' });
+        return;
+      }
+      res.json({ ok: true });
+      return;
+    } catch {
+      res.status(502).json({ error: 'AASTRA backend is unreachable.' });
+      return;
+    }
+  }
+
+  res.status(404).json({ error: 'Unknown record. Refresh the workspace.' });
+});
+
+// ============================================================================
+// PYTHON AASTRA BACKEND AUTO-START SUPERVISOR (1-Command DX!)
+// ============================================================================
+let pythonBackendProc: ChildProcess | null = null;
+
+async function isPythonBackendHealthy(): Promise<boolean> {
+  try {
+    const res = await fetch(`${AASTRA_BACKEND_URL}/health`, {
+      signal: AbortSignal.timeout(1200),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function ensurePythonBackendRunning(): Promise<void> {
+  if (process.env.AASTRA_AUTO_START_BACKEND === 'false') {
+    return;
+  }
+  if (await isPythonBackendHealthy()) {
+    console.log(`[aastra] Python AASTRA backend already running at ${AASTRA_BACKEND_URL}`);
+    return;
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(AASTRA_BACKEND_URL);
+  } catch {
+    return;
+  }
+  if (!['127.0.0.1', 'localhost'].includes(parsedUrl.hostname)) {
+    return;
+  }
+
+  const backendDir = path.resolve(process.cwd(), 'backend');
+  if (!fs.existsSync(backendDir)) {
+    return;
+  }
+
+  const backendPort = parsedUrl.port || '8000';
+  const venvUvicorn = path.join(backendDir, '.venv', 'bin', 'uvicorn');
+  const cmd = fs.existsSync(venvUvicorn) ? venvUvicorn : 'uv';
+  const args = fs.existsSync(venvUvicorn)
+    ? ['aastra.main:app', '--host', '127.0.0.1', '--port', backendPort]
+    : ['run', '--offline', '--no-sync', 'uvicorn', 'aastra.main:app', '--host', '127.0.0.1', '--port', backendPort];
+
+  console.log(`[aastra] Auto-starting Python AASTRA backend on port ${backendPort}...`);
+  const child = spawn(cmd, args, {
+    cwd: backendDir,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: process.env,
+  });
+  pythonBackendProc = child;
+
+  child.stdout?.on('data', (chunk: Buffer) => {
+    const text = chunk.toString().trim();
+    if (text) console.log(`[aastra-py] ${text}`);
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    const text = chunk.toString().trim();
+    if (text) console.log(`[aastra-py] ${text}`);
+  });
+  child.on('exit', (code) => {
+    if (pythonBackendProc === child) {
+      pythonBackendProc = null;
+    }
+    if (code !== null && code !== 0) {
+      console.warn(`[aastra-py] Backend exited with code ${code}`);
+    }
+  });
+
+  const stopChild = () => {
+    if (pythonBackendProc && !pythonBackendProc.killed) {
+      pythonBackendProc.kill('SIGTERM');
+    }
   };
-  db.inventory.push(record);
-  saveDb(db);
-  res.status(201).json({ item: record });
-});
+  process.once('SIGINT', () => {
+    stopChild();
+    process.exit(0);
+  });
+  process.once('SIGTERM', () => {
+    stopChild();
+    process.exit(0);
+  });
+  process.once('exit', stopChild);
 
-app.patch('/api/inventory/:id', requireAuth, (req: AuthedRequest, res: Response) => {
-  const uid = req.currentUser!.id;
-  const id = String(req.params.id || '');
-  const item = db.inventory.find((r) => r.id === id && r.ownerId === uid);
-  if (!item) {
-    res.status(404).json({ error: 'Item not found.' });
-    return;
-  }
-  const stock = clampNumber(req.body?.stock, 0, 1_000_000);
-  if (stock === null) {
-    res.status(400).json({ error: 'Stock must be a non-negative number.' });
-    return;
-  }
-  item.stock = Math.round(stock);
-  saveDb(db);
-  res.json({ item });
-});
-
-app.delete('/api/inventory/:id', requireAuth, (req: AuthedRequest, res: Response) => {
-  const uid = req.currentUser!.id;
-  const id = String(req.params.id || '');
-  const idx = db.inventory.findIndex((r) => r.id === id && r.ownerId === uid);
-  if (idx === -1) {
-    res.status(404).json({ error: 'Item not found.' });
-    return;
-  }
-  db.inventory.splice(idx, 1);
-  saveDb(db);
-  res.json({ ok: true });
-});
-
-// ============================================================================
-// STARTER DATA SEEDER (Only triggered explicitly when a user clicks the button)
-// ============================================================================
-
-app.post('/api/starter', requireAuth, (req: AuthedRequest, res: Response) => {
-  const uid = req.currentUser!.id;
-  const hasExisting =
-    db.ledger.some((r) => r.ownerId === uid) || db.inventory.some((r) => r.ownerId === uid);
-  if (hasExisting) {
-    res.json({ ok: true, message: 'Records already exist.' });
-    return;
-  }
-  const baseTs = Date.now();
-  const nowIso = new Date().toISOString();
-
-  db.inventory.push(
-    {
-      id: safeId('inv'),
-      ownerId: uid,
-      sku: 'SKU-BIS-01',
-      name: 'Butter Biscuits Packet',
-      category: 'Snacks',
-      stock: 42,
-      reorderAt: 10,
-      unitPrice: 30,
-      supplier: 'Metro Traders',
-    },
-    {
-      id: safeId('inv'),
-      ownerId: uid,
-      sku: 'SKU-OIL-01',
-      name: 'Cold-Pressed Mustard Oil (15L)',
-      category: 'Pantry',
-      stock: 6,
-      reorderAt: 10,
-      unitPrice: 1340,
-      supplier: 'Metro Traders',
-    },
-    {
-      id: safeId('inv'),
-      ownerId: uid,
-      sku: 'SKU-COF-04',
-      name: 'Single-Origin Roast Beans (1kg)',
-      category: 'Beverage',
-      stock: 28,
-      reorderAt: 12,
-      unitPrice: 680,
-      supplier: 'Malabar Roasters',
-    },
-    {
-      id: safeId('inv'),
-      ownerId: uid,
-      sku: 'SKU-FLT-09',
-      name: 'Brass Coffee Filter Set',
-      category: 'Hardware',
-      stock: 4,
-      reorderAt: 8,
-      unitPrice: 390,
-      supplier: 'Kaveri Wholesale',
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    if (await isPythonBackendHealthy()) {
+      console.log(`[aastra] Python AASTRA backend is live at ${AASTRA_BACKEND_URL}`);
+      return;
     }
-  );
-
-  db.parties.push(
-    {
-      id: safeId('pty'),
-      ownerId: uid,
-      name: 'Ram',
-      role: 'Customer',
-      phone: '',
-      note: 'Regular morning buyer',
-      isFavorite: true,
-      createdAt: nowIso,
-    },
-    {
-      id: safeId('pty'),
-      ownerId: uid,
-      name: 'Priya',
-      role: 'Customer',
-      phone: '',
-      note: 'Monthly grocery orders',
-      isFavorite: false,
-      createdAt: nowIso,
-    },
-    {
-      id: safeId('pty'),
-      ownerId: uid,
-      name: 'Metro Traders',
-      role: 'Retailer',
-      phone: '',
-      note: 'Primary pantry distributor',
-      isFavorite: true,
-      createdAt: nowIso,
-    },
-    {
-      id: safeId('pty'),
-      ownerId: uid,
-      name: 'Malabar Roasters',
-      role: 'Retailer',
-      phone: '',
-      note: 'Coffee beans supplier',
-      isFavorite: false,
-      createdAt: nowIso,
-    },
-    {
-      id: safeId('pty'),
-      ownerId: uid,
-      name: 'Kaveri Wholesale',
-      role: 'Retailer',
-      phone: '',
-      note: 'Hardware & filters',
-      isFavorite: false,
-      createdAt: nowIso,
-    }
-  );
-
-  db.ledger.push(
-    {
-      id: safeId('tx'),
-      ownerId: uid,
-      date: 'Today',
-      description: 'Counter sales — Morning shift',
-      category: 'Sale',
-      amount: 24500,
-      source: 'Voice',
-      partyName: 'Ram',
-      createdAt: baseTs - 1000,
-    },
-    {
-      id: safeId('tx'),
-      ownerId: uid,
-      date: 'Today',
-      description: 'Damaged jar refund — Customer',
-      category: 'Sales Return',
-      amount: 1080,
-      source: 'Manual',
-      partyName: 'Priya',
-      createdAt: baseTs - 2000,
-    },
-    {
-      id: safeId('tx'),
-      ownerId: uid,
-      date: 'Yesterday',
-      description: 'Malabar Roasters — Bean restock',
-      category: 'Purchase',
-      amount: 13600,
-      source: 'Invoice OCR',
-      partyName: 'Malabar Roasters',
-      createdAt: baseTs - 3000,
-    },
-    {
-      id: safeId('tx'),
-      ownerId: uid,
-      date: 'Yesterday',
-      description: 'Returned cracked filter pack — Kaveri',
-      category: 'Purchase Return',
-      amount: 1560,
-      source: 'Manual',
-      partyName: 'Kaveri Wholesale',
-      createdAt: baseTs - 4000,
-    },
-    {
-      id: safeId('tx'),
-      ownerId: uid,
-      date: '17 Dec',
-      description: 'Shop electricity bill',
-      category: 'Expense',
-      amount: 2400,
-      source: 'Manual',
-      createdAt: baseTs - 5000,
-    }
-  );
-
-  saveDb(db);
-  res.status(201).json({ ok: true });
-});
+  }
+  console.warn(`[aastra] Python backend did not become healthy in time; website will keep retrying on requests.`);
+}
 
 // ============================================================================
 // SERVER BOOTSTRAP (Vite Middleware in Dev, Static `dist/` in Production)
 // ============================================================================
 async function startServer() {
+  await ensurePythonBackendRunning();
+  const server = createServer(app);
+
   if (!IS_PROD) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, ws: { server } },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -995,7 +1607,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  server.listen(PORT, process.env.HOST || '0.0.0.0', () => {
     console.log(`AASTRA server running on http://0.0.0.0:${PORT}`);
   });
 }

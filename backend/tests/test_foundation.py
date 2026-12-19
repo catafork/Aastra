@@ -45,11 +45,23 @@ def test_cors_and_interactive_docs_available(client: TestClient) -> None:
         },
     )
     assert preflight.status_code == 200
-    assert preflight.headers.get("access-control-allow-origin") == "*"
+    assert preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    external = client.options("/api/inventory", headers={
+        "Origin": "https://example.org", "Access-Control-Request-Method": "GET",
+    })
+    assert external.status_code == 400
 
     docs_response = client.get("/docs")
     assert docs_response.status_code == 200
     assert "Swagger UI" in docs_response.text
+
+
+def test_retired_stock_sheet_upload_endpoint_returns_404(client: TestClient) -> None:
+    response = client.post(
+        "/api/inventory/upload-sheet",
+        files={"file": ("stock.csv", b"Name,Qty\nBiscuits,10\n", "text/csv")},
+    )
+    assert response.status_code == 404
 
 
 def test_inventory_space_groups_by_category_with_low_stock_flags(client: TestClient) -> None:
@@ -59,42 +71,88 @@ def test_inventory_space_groups_by_category_with_low_stock_flags(client: TestCli
     assert_valid_spoken_fields(data)
 
     summary = data["summary"]
-    assert summary["total_items"] == 10
+    assert summary["total_items"] == 5
     assert summary["total_categories"] == 4
-    # Real Apple Juice (12<=15), Wai Wai (8<=10), Lays (15<=15), Sugar (4<=6)
-    assert summary["low_stock_count"] == 4
+    # Wai Wai Noodles (12<=20), Cooking Oil (10<=12)
+    assert summary["low_stock_count"] == 2
     assert summary["total_inventory_value_npr"] > 0
 
     categories = {group["category"]: group for group in data["categories"]}
     assert set(categories.keys()) == {
         "Beverages",
         "Dairy & Confectionery",
-        "Raw Materials & Packaging",
+        "Groceries & Essentials",
         "Snacks & Noodles",
     }
 
     beverages = {item["name"]: item for item in categories["Beverages"]["items"]}
-    assert "Frooti Mango Pack" in beverages
-    assert beverages["Frooti Mango Pack"]["is_low_stock"] is False
-    assert beverages["Real Apple Juice 1L"]["is_low_stock"] is True
+    assert "Frooti Pack" in beverages
+    assert beverages["Frooti Pack"]["is_low_stock"] is False
 
     snacks = {item["name"]: item for item in categories["Snacks & Noodles"]["items"]}
-    # Boundary condition: quantity == reorder_threshold is flagged low stock
-    assert snacks["Lays Classic Salted Box"]["is_low_stock"] is True
+    assert snacks["Biscuits"]["is_low_stock"] is False
+    assert snacks["Wai Wai Noodles"]["is_low_stock"] is True
 
 
-def test_active_alerts_returns_low_stock_and_bill_discrepancy(client: TestClient) -> None:
+def test_active_alerts_returns_low_stock_and_credit_alerts(client: TestClient) -> None:
     response = client.get("/api/alerts")
     assert response.status_code == 200
     data = response.json()
     assert_valid_spoken_fields(data)
 
     summary = data["summary"]
-    assert summary["total_active"] == 6
-    assert summary["by_type"]["low_stock"] == 4
-    assert summary["by_type"]["bill_discrepancy"] == 1
+    assert summary["total_active"] == 3
+    assert summary["by_type"]["low_stock"] == 2
     assert summary["by_type"]["udharo_overdue"] == 1
     assert all(alert["is_resolved"] is False for alert in data["alerts"])
+
+
+def _flat_inventory(client: TestClient) -> list[dict[str, object]]:
+    data = client.get("/api/inventory").json()
+    return [item for group in data["categories"] for item in group["items"]]
+
+
+def test_reset_demo_produces_minimal_priced_npr_dataset(client: TestClient) -> None:
+    # Pollute the workspace first so the reset has junk to clear.
+    junk = client.post(
+        "/api/inventory",
+        json={"name": "Junk Test Item", "quantity": 1, "unit": "pcs", "unit_cost": 1, "selling_price": 2},
+    )
+    assert junk.status_code in (200, 201)
+
+    reset = client.post("/api/demo/reset")
+    assert reset.status_code == 200
+    counts = reset.json()["seeded_counts"]
+    assert counts["inventory_items"] == 5
+    assert counts["customers"] == 4
+    assert counts["transactions"] == 5
+
+    items = {item["name"]: item for item in _flat_inventory(client)}
+    assert set(items) == {"Biscuits", "Whole Milk", "Wai Wai Noodles", "Frooti Pack", "Cooking Oil"}
+    assert items["Biscuits"]["unit"] == "packet"
+    assert items["Whole Milk"]["unit"] == "Gallon"
+    for item in items.values():
+        assert item["unit_cost"] > 0
+        assert item["selling_price"] > item["unit_cost"]
+        assert item["quantity"] > 0
+        assert item["reorder_threshold"] > 0
+
+    parties = {c["name"]: c for c in client.get("/api/customers").json()["customers"]}
+    assert set(parties) == {"Nitin Sharma", "Ramesh Traders", "Sita Kirana Store", "Himalayan Mart"}
+    assert {n for n, c in parties.items() if c["is_favorite"]} == {"Nitin Sharma", "Ramesh Traders"}
+    assert {n for n, c in parties.items() if c["party_type"] == "retailer"} == {
+        "Ramesh Traders",
+        "Himalayan Mart",
+    }
+
+    transactions = client.get("/api/transactions").json()["transactions"]
+    assert len(transactions) == 5
+    assert {tx["type"] for tx in transactions} == {"sale", "purchase", "expense"}
+    assert all(tx["total_amount"] > 0 for tx in transactions)
+    # Exactly one small explicit credit balance; every other sale is paid in cash.
+    credit_sales = [tx for tx in transactions if tx["payment_status"] != "paid"]
+    assert len(credit_sales) == 1
+    assert credit_sales[0]["vendor_or_customer"] == "Sita Kirana Store"
 
 
 def test_demo_reset_is_repeatable_with_identical_results(
@@ -102,7 +160,7 @@ def test_demo_reset_is_repeatable_with_identical_results(
 ) -> None:
     # Mutate database directly to simulate dirty state before reset
     conn = sqlite3.connect(str(temp_db_path))
-    conn.execute("UPDATE inventory SET quantity = 999 WHERE name = 'Frooti Mango Pack'")
+    conn.execute("UPDATE inventory SET quantity = 999 WHERE name = 'Biscuits'")
     conn.execute("DELETE FROM alerts")
     conn.commit()
     conn.close()
@@ -111,20 +169,24 @@ def test_demo_reset_is_repeatable_with_identical_results(
     assert first_reset.status_code == 200
     first_reset_data = first_reset.json()
     assert first_reset_data["status"] == "ok"
-    assert first_reset_data["starting_tier"] == "Silver"
     assert_valid_spoken_fields(first_reset_data)
 
     first_inventory = client.get("/api/inventory").json()
     first_alerts = client.get("/api/alerts").json()
+
+    first_customers = client.get("/api/customers").json()
+    first_transactions = client.get("/api/transactions").json()
 
     second_reset = client.post("/api/demo/reset")
     assert second_reset.status_code == 200
     assert second_reset.json() == first_reset_data
     assert client.get("/api/inventory").json() == first_inventory
     assert client.get("/api/alerts").json() == first_alerts
+    assert client.get("/api/customers").json() == first_customers
+    assert client.get("/api/transactions").json() == first_transactions
 
 
-def test_seed_data_includes_ramesh_and_starts_in_silver_tier_math(
+def test_seed_data_includes_favourites_and_clean_verified_ledger(
     client: TestClient, temp_db_path: Path
 ) -> None:
     # Trigger lifespan seeding via health check
@@ -133,24 +195,15 @@ def test_seed_data_includes_ramesh_and_starts_in_silver_tier_math(
     conn = sqlite3.connect(str(temp_db_path))
     conn.row_factory = sqlite3.Row
     try:
-        ramesh = conn.execute("SELECT * FROM customers WHERE name = 'Ramesh'").fetchone()
+        ramesh = conn.execute("SELECT * FROM customers WHERE name = 'Ramesh Traders'").fetchone()
         assert ramesh is not None
         assert ramesh["udharo_balance"] == 0.0
         assert ramesh["total_purchases"] == 3600.0
+        assert ramesh["is_favorite"] == 1
 
-        # Verify Silver-tier math: 9 verified + 1 flagged, 1 unresolved bill_discrepancy alert
         tx_rows = conn.execute("SELECT type, total_amount, audit_status FROM transactions").fetchall()
-        assert len(tx_rows) == 10
-        verified_count = sum(1 for row in tx_rows if row["audit_status"] in ("verified", "corrected"))
-        assert verified_count == 9
-
-        unresolved_bill_alerts = conn.execute(
-            "SELECT COUNT(*) AS c FROM alerts WHERE alert_type = 'bill_discrepancy' AND is_resolved = 0"
-        ).fetchone()["c"]
-        assert unresolved_bill_alerts == 1
-
-        hygiene_score = max(0, min(100, round((verified_count / len(tx_rows)) * 100) - 18 * unresolved_bill_alerts))
-        assert 65 <= hygiene_score < 85
+        assert len(tx_rows) == 5
+        assert all(row["audit_status"] == "verified" for row in tx_rows)
 
         revenue = sum(row["total_amount"] for row in tx_rows if row["type"] == "sale")
         expenses = sum(row["total_amount"] for row in tx_rows if row["type"] in ("purchase", "expense"))
@@ -176,7 +229,7 @@ def test_structured_errors_never_leak_tracebacks(test_settings: Settings) -> Non
 
         server_err = client.get("/_test_boom", headers={"Origin": "http://localhost:5173"})
         assert server_err.status_code == 500
-        assert server_err.headers.get("access-control-allow-origin") == "*"
+        assert server_err.headers.get("access-control-allow-origin") == "http://localhost:5173"
         err_data = server_err.json()
         assert err_data["error"] == "internal_server_error"
         assert err_data["status_code"] == 500

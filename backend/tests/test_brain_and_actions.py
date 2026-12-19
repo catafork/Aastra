@@ -40,17 +40,17 @@ def test_read_only_questions_execute_immediately_with_live_sqlite_data(
     customer_data = customer_resp.json()
     assert_valid_spoken_fields(customer_data)
     assert customer_data["pending_action"] is None
-    assert "4,800" in customer_data["reply"] or "4800" in customer_data["reply"]
+    assert "1,450" in customer_data["reply"] or "1450" in customer_data["reply"]
     assert customer_data["customer_reminder"] is not None
     assert customer_data["customer_reminder"]["customer_name"] == "Sita Kirana Store"
-    assert customer_data["customer_reminder"]["udharo_balance"] == 4800.0
+    assert customer_data["customer_reminder"]["udharo_balance"] == 1450.0
 
 
 def test_full_ramesh_udharo_lifecycle_end_to_end(client: TestClient) -> None:
-    # 1. Stage credit sale for Ramesh (12 packs of Frooti on Udharo -> 12 * 120 = Rs. 1,440)
+    # 1. Stage credit sale for Ramesh Traders (12 packs of Frooti on Udharo -> 12 * 120 = Rs. 1,440)
     stage_resp = client.post(
         "/api/chat",
-        json={"message": "Ramesh took 12 packs of Frooti on udharo", "session_id": "demo"},
+        json={"message": "Ramesh Traders took 12 packs of Frooti on udharo", "session_id": "demo"},
     )
     assert stage_resp.status_code == 200
     stage_data = stage_resp.json()
@@ -68,7 +68,7 @@ def test_full_ramesh_udharo_lifecycle_end_to_end(client: TestClient) -> None:
         item
         for group in inv_before["categories"]
         for item in group["items"]
-        if item["name"] == "Frooti Mango Pack"
+        if item["name"] == "Frooti Pack"
     )
     assert frooti_before["quantity"] == 48.0
 
@@ -79,28 +79,28 @@ def test_full_ramesh_udharo_lifecycle_end_to_end(client: TestClient) -> None:
     assert_valid_spoken_fields(confirm_data)
     assert confirm_data["status"] == "confirmed"
     assert confirm_data["hud_state"] == "success"
-    assert confirm_data["dashboard_state"]["inventory_summary"]["total_items"] == 10
-    # Total factory udharo increased from 12,600 to 14,040
-    assert confirm_data["dashboard_state"]["customers_summary"]["total_udharo_receivable_npr"] == 14040.0
+    assert confirm_data["dashboard_state"]["inventory_summary"]["total_items"] == 5
+    # Total factory udharo increased from 1,450 to 2,890
+    assert confirm_data["dashboard_state"]["customers_summary"]["total_udharo_receivable_npr"] == 2890.0
 
-    # Verify Frooti stock deducted to 36 and Ramesh Customer Space updated
+    # Verify Frooti stock deducted to 36 and Ramesh Traders Customer Space updated
     inv_after = client.get("/api/inventory").json()
     frooti_after = next(
         item
         for group in inv_after["categories"]
         for item in group["items"]
-        if item["name"] == "Frooti Mango Pack"
+        if item["name"] == "Frooti Pack"
     )
     assert frooti_after["quantity"] == 36.0
 
     customers = client.get("/api/customers").json()["customers"]
-    ramesh = next(c for c in customers if c["name"] == "Ramesh")
+    ramesh = next(c for c in customers if c["name"] == "Ramesh Traders")
     assert ramesh["udharo_balance"] == 1440.0
 
-    # 3. Mentioning Ramesh again triggers automatic unpaid Udharo reminder
+    # 3. Mentioning Ramesh Traders again triggers automatic unpaid Udharo reminder
     mention_resp = client.post(
         "/api/chat",
-        json={"message": "Ramesh just walked in, how many Frooti do we have left?"},
+        json={"message": "Ramesh Traders just walked in, how many Frooti do we have left?"},
     )
     assert mention_resp.status_code == 200
     mention_data = mention_resp.json()
@@ -108,15 +108,15 @@ def test_full_ramesh_udharo_lifecycle_end_to_end(client: TestClient) -> None:
     assert mention_data["pending_action"] is None
     reminder = mention_data["customer_reminder"]
     assert reminder is not None
-    assert reminder["customer_name"] == "Ramesh"
+    assert reminder["customer_name"] == "Ramesh Traders"
     assert reminder["udharo_balance"] == 1440.0
     assert "Frooti" in reminder["reminder_text"]
     assert "1,440" in mention_data["reply"] or "1,440" in mention_data["tts_text"]
 
-    # 4. Record partial payment of Rs. 500 from Ramesh
+    # 4. Record partial payment of Rs. 500 from Ramesh Traders
     pay_stage = client.post(
         "/api/chat",
-        json={"message": "Ramesh paid 500 rupees towards his udharo"},
+        json={"message": "Ramesh Traders paid 500 rupees towards his udharo"},
     )
     assert pay_stage.status_code == 200
     pay_data = pay_stage.json()
@@ -144,14 +144,14 @@ def test_negative_stock_guard_blocks_confirm_when_stock_drops_after_staging(
     # Stage sale of 40 packs of Frooti (48 available at staging time)
     first_stage = client.post(
         "/api/chat",
-        json={"message": "Ramesh took 40 packs of Frooti on udharo"},
+        json={"message": "Ramesh Traders took 40 packs of Frooti on udharo"},
     ).json()
     first_action_id = first_stage["pending_action"]["id"]
 
     # Stage & confirm another sale of 20 packs first (drops Frooti from 48 -> 28)
     second_stage = client.post(
         "/api/chat",
-        json={"message": "Pokhara Retail Mart bought 20 packs of Frooti paid cash"},
+        json={"message": "Nitin Sharma bought 20 packs of Frooti paid cash"},
     ).json()
     second_confirm = client.post(f"/api/actions/{second_stage['pending_action']['id']}/confirm")
     assert second_confirm.status_code == 200
@@ -164,17 +164,17 @@ def test_negative_stock_guard_blocks_confirm_when_stock_drops_after_staging(
     assert "insufficient stock" in blocked_data["detail"].lower()
     assert_valid_spoken_fields(blocked_data)
 
-    # Stock remains 28 (never negative) and Ramesh Udharo remains 0
+    # Stock remains 28 (never negative) and Ramesh Traders Udharo remains 0
     inv = client.get("/api/inventory").json()
     frooti = next(
         item
         for g in inv["categories"]
         for item in g["items"]
-        if item["name"] == "Frooti Mango Pack"
+        if item["name"] == "Frooti Pack"
     )
     assert frooti["quantity"] == 28.0
     customers = client.get("/api/customers").json()["customers"]
-    ramesh = next(c for c in customers if c["name"] == "Ramesh")
+    ramesh = next(c for c in customers if c["name"] == "Ramesh Traders")
     assert ramesh["udharo_balance"] == 0.0
 
 
@@ -242,7 +242,7 @@ def test_voice_transcript_wrapper_and_stock_update_alert_refresh(client: TestCli
     # Voice wrapper runs the exact same AASTRA Brain pipeline
     voice_resp = client.post(
         "/api/voice",
-        json={"transcript": "Add 20 packs of Real Apple Juice 1L", "session_id": "voice-1"},
+        json={"transcript": "Add 20 packets of Wai Wai Noodles", "session_id": "voice-1"},
     )
     assert voice_resp.status_code == 200
     voice_data = voice_resp.json()
@@ -252,13 +252,13 @@ def test_voice_transcript_wrapper_and_stock_update_alert_refresh(client: TestCli
     assert action is not None
     assert action["action_type"] == "update_stock"
 
-    # Confirming raises Real Apple Juice from 12 -> 32 (above threshold 15), resolving its low-stock alert
+    # Confirming raises Wai Wai Noodles from 12 -> 32 (above threshold 20), resolving its low-stock alert
     confirm_resp = client.post(f"/api/actions/{action['id']}/confirm")
     assert confirm_resp.status_code == 200
     confirm_data = confirm_resp.json()
     assert_valid_spoken_fields(confirm_data)
-    assert confirm_data["dashboard_state"]["inventory_summary"]["low_stock_count"] == 3
-    assert confirm_data["dashboard_state"]["alerts_summary"]["by_type"]["low_stock"] == 3
+    assert confirm_data["dashboard_state"]["inventory_summary"]["low_stock_count"] == 1
+    assert confirm_data["dashboard_state"]["alerts_summary"]["by_type"]["low_stock"] == 1
 
 
 def test_pluggable_ai_client_supports_cloud_tool_calls_and_local_json_fallback(

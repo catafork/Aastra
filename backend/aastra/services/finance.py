@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from fastapi import HTTPException
+
 from aastra.db import db_session
-from aastra.formatting import format_npr, format_npr_spoken, sanitize_tts
+from aastra.formatting import business_date, format_npr, format_npr_spoken, sanitize_tts
 from aastra.schemas import (
     AuditStatus,
     FactorImpact,
@@ -20,11 +23,277 @@ from aastra.schemas import (
     LoanReadinessResponse,
     LoanTier,
     PaymentStatus,
+    TransactionCreateRequest,
     TransactionItemResponse,
     TransactionsSpaceResponse,
     TransactionsSummary,
     TransactionType,
 )
+from aastra.services.alerts import sync_operational_alerts
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def create_manual_transaction(
+    db_path: Path, req: TransactionCreateRequest
+) -> TransactionItemResponse:
+    """Persist a manually entered transaction directly into SQLite and refresh alerts."""
+    now_iso = _utc_now_iso()
+    amount = round(float(req.amount), 2)
+    vendor_or_customer = req.vendor_or_customer.strip() or (
+        "Walk-in Customer" if req.type in ("sale", "customer_payment") else "Direct Vendor"
+    )
+    description = req.description.strip()
+    bill_date = (req.bill_date or "").strip() or business_date()
+    category_tag = f"[{req.category_label.strip()}] " if req.category_label else ""
+    audit_notes = f"{category_tag}{description} (Source: {req.source})".strip()
+
+    if req.payment_status != "paid" and (req.type != "sale" or vendor_or_customer.lower() in ("walk-in customer", "counter", "cash customer")):
+        raise HTTPException(status_code=422, detail="Udharo requires a named customer sale.")
+    if req.payment_status == "partial" and not 0 < round(req.paid_amount or 0, 2) < amount:
+        raise HTTPException(status_code=422, detail="Check the amount paid.")
+    if req.payment_status == "paid":
+        paid_amount = amount
+        udharo_amount = 0.0
+    elif req.payment_status == "udharo":
+        paid_amount = 0.0
+        udharo_amount = amount
+    else:
+        paid_amount = round(
+            max(0.0, min(amount, float(req.paid_amount if req.paid_amount is not None else 0.0))),
+            2,
+        )
+        udharo_amount = round(amount - paid_amount, 2)
+
+    items_json = json.dumps(
+        [{"name": description, "quantity": 1.0, "unit_price": amount, "total": amount}]
+    )
+
+    with db_session(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if amount <= 0:
+            raise HTTPException(status_code=422, detail="Minimum amount is Rs. 0.01.")
+        if req.inventory_id is not None:
+            item = conn.execute("SELECT * FROM inventory WHERE id=?", (req.inventory_id,)).fetchone()
+            qty = round(req.quantity, 2)
+            signs = {"Sale": -1, "Purchase Return": -1, "Purchase": 1, "Sales Return": 1}
+            label = req.category_label or req.type.title()
+            if not item or label not in signs or qty <= 0:
+                raise HTTPException(status_code=422, detail="Check the item, category and quantity.")
+            delta = signs[label] * qty
+            if item["quantity"] + delta < 0:
+                raise HTTPException(status_code=409, detail="Not enough stock for this transaction.")
+            conn.execute("UPDATE inventory SET quantity=round(quantity+?,2), updated_at=? WHERE id=?",
+                         (delta, now_iso, item["id"]))
+            items_json = json.dumps([{"inventory_id": item["id"], "name": item["name"], "unit": item["unit"],
+                                      "quantity": qty, "unit_price": round(amount/qty, 2),
+                                      "total": amount, "stock_delta": delta}])
+        customer_id: int | None = None
+        if req.type == "sale" and vendor_or_customer.lower() not in (
+            "walk-in customer",
+            "counter",
+            "cash customer",
+        ):
+            cust_row = conn.execute(
+                "SELECT * FROM customers WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))",
+                (vendor_or_customer,),
+            ).fetchone()
+            if cust_row is None:
+                c_cur = conn.execute(
+                    """
+                    INSERT INTO customers (
+                        name, phone, address, udharo_balance, total_purchases,
+                        total_paid, notes, created_at, updated_at
+                    ) VALUES (?, '', '', 0.0, 0.0, 0.0, 'Added from manual ledger entry.', ?, ?)
+                    """,
+                    (vendor_or_customer, now_iso, now_iso),
+                )
+                assert c_cur.lastrowid is not None
+                customer_id = int(c_cur.lastrowid)
+                cust_row = conn.execute(
+                    "SELECT * FROM customers WHERE id = ?", (customer_id,)
+                ).fetchone()
+            else:
+                customer_id = int(cust_row["id"])
+
+        tx_cursor = conn.execute(
+            """
+            INSERT INTO transactions (
+                type, vendor_or_customer, customer_id, payment_status,
+                paid_amount, udharo_amount, items_json, subtotal, tax,
+                total_amount, bill_number, bill_date, bill_image_path,
+                audit_status, audit_notes, created_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, NULL, ?, NULL, 'verified', ?, ?
+            )
+            """,
+            (
+                req.type,
+                vendor_or_customer,
+                customer_id,
+                req.payment_status,
+                paid_amount,
+                udharo_amount,
+                items_json,
+                amount,
+                amount,
+                bill_date,
+                audit_notes,
+                now_iso,
+            ),
+        )
+        assert tx_cursor.lastrowid is not None
+        tx_id = int(tx_cursor.lastrowid)
+
+        if customer_id is not None and req.type == "sale":
+            c_row = conn.execute(
+                "SELECT * FROM customers WHERE id = ?", (customer_id,)
+            ).fetchone()
+            if c_row is not None:
+                new_udharo = round(float(c_row["udharo_balance"]) + udharo_amount, 2)
+                new_purchases = round(float(c_row["total_purchases"]) + amount, 2)
+                new_paid = round(float(c_row["total_paid"]) + paid_amount, 2)
+                conn.execute(
+                    """
+                    UPDATE customers
+                    SET udharo_balance = ?, total_purchases = ?, total_paid = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_udharo, new_purchases, new_paid, now_iso, customer_id),
+                )
+                entry_type = (
+                    "sale_udharo"
+                    if req.payment_status == "udharo"
+                    else ("sale_partial" if req.payment_status == "partial" else "sale_paid")
+                )
+                conn.execute(
+                    """
+                    INSERT INTO customer_ledger (
+                        customer_id, transaction_id, entry_type, items_json,
+                        total_amount, paid_amount, udharo_delta, balance_after,
+                        notes, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        customer_id,
+                        tx_id,
+                        entry_type,
+                        items_json,
+                        amount,
+                        paid_amount,
+                        udharo_amount,
+                        new_udharo,
+                        description,
+                        now_iso,
+                    ),
+                )
+
+        sync_operational_alerts(conn)
+        row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+        assert row is not None
+
+    return TransactionItemResponse(
+        id=int(row["id"]),
+        type=cast(TransactionType, str(row["type"])),
+        vendor_or_customer=str(row["vendor_or_customer"]),
+        customer_id=int(row["customer_id"]) if row["customer_id"] is not None else None,
+        payment_status=cast(PaymentStatus, str(row["payment_status"])),
+        paid_amount=round(float(row["paid_amount"]), 2),
+        udharo_amount=round(float(row["udharo_amount"]), 2),
+        items=_parse_line_items(str(row["items_json"])),
+        subtotal=round(float(row["subtotal"]), 2),
+        tax=round(float(row["tax"]), 2),
+        total_amount=round(float(row["total_amount"]), 2),
+        bill_number=str(row["bill_number"]) if row["bill_number"] is not None else None,
+        bill_date=str(row["bill_date"]) if row["bill_date"] is not None else None,
+        audit_status=cast(AuditStatus, str(row["audit_status"])),
+        audit_notes=str(row["audit_notes"] or ""),
+        created_at=str(row["created_at"]),
+    )
+
+
+def delete_transaction(db_path: Path, tx_id: int) -> None:
+    """Delete a confirmed transaction and clean up linked customer ledger/balances."""
+    now_iso = _utc_now_iso()
+    with db_session(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        tx_row = conn.execute(
+            "SELECT * FROM transactions WHERE id = ?", (tx_id,)
+        ).fetchone()
+        if tx_row is None:
+            raise HTTPException(
+                status_code=404, detail=f"Transaction {tx_id} was not found."
+            )
+
+        if tx_row["bill_image_path"]:
+            raise HTTPException(status_code=409, detail="Scanned bills require a stock and ledger correction together.")
+        for line in json.loads(tx_row["items_json"]):
+            if "inventory_id" in line:
+                restored = conn.execute(
+                    "UPDATE inventory SET quantity=round(quantity-?,2), updated_at=? WHERE id=? AND quantity>=?",
+                    (line["stock_delta"], now_iso, line["inventory_id"], line["stock_delta"]),
+                )
+                if not restored.rowcount:
+                    raise HTTPException(status_code=409, detail="Cannot reverse this stock movement.")
+        customer_id = tx_row["customer_id"]
+        if customer_id is not None:
+            c_row = conn.execute(
+                "SELECT * FROM customers WHERE id = ?", (int(customer_id),)
+            ).fetchone()
+            if c_row is not None:
+                tx_type = str(tx_row["type"])
+                if tx_type == "sale" and (float(tx_row["udharo_amount"]) > float(c_row["udharo_balance"]) or conn.execute(
+                    "SELECT 1 FROM customer_ledger WHERE customer_id=? AND transaction_id>? AND balance_after<?",
+                    (customer_id, tx_id, tx_row["udharo_amount"]),
+                ).fetchone()):
+                    raise HTTPException(status_code=409, detail="Reverse linked payments before deleting this sale.")
+                if tx_type == "sale":
+                    new_udharo = max(
+                        0.0,
+                        round(float(c_row["udharo_balance"]) - float(tx_row["udharo_amount"]), 2),
+                    )
+                    new_purchases = max(
+                        0.0,
+                        round(float(c_row["total_purchases"]) - float(tx_row["total_amount"]), 2),
+                    )
+                    new_paid = max(
+                        0.0,
+                        round(float(c_row["total_paid"]) - float(tx_row["paid_amount"]), 2),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE customers
+                        SET udharo_balance = ?, total_purchases = ?, total_paid = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_udharo, new_purchases, new_paid, now_iso, int(customer_id)),
+                    )
+                elif tx_type == "customer_payment":
+                    new_udharo = round(
+                        float(c_row["udharo_balance"]) + float(tx_row["paid_amount"]), 2
+                    )
+                    new_paid = max(
+                        0.0,
+                        round(float(c_row["total_paid"]) - float(tx_row["paid_amount"]), 2),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE customers
+                        SET udharo_balance = ?, total_paid = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_udharo, new_paid, now_iso, int(customer_id)),
+                    )
+
+        conn.execute("DELETE FROM customer_ledger WHERE transaction_id = ?", (tx_id,))
+        if customer_id is not None:
+            delta = tx_row["udharo_amount"] if tx_row["type"] == "sale" else -tx_row["paid_amount"]
+            conn.execute("UPDATE customer_ledger SET balance_after=round(balance_after-?,2) WHERE customer_id=? AND transaction_id>?",
+                         (delta, customer_id, tx_id))
+        conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+        sync_operational_alerts(conn)
 
 MAX_ELIGIBLE_CREDIT_NPR = 1_500_000
 DISCREPANCY_ALERT_PENALTY = 18
@@ -56,6 +325,7 @@ def _parse_line_items(raw_json: str) -> list[LineItem]:
             continue
         items.append(
             LineItem(
+                unit=str(entry.get("unit", "")),
                 name=name,
                 quantity=quantity,
                 unit_price=unit_price,
@@ -67,18 +337,21 @@ def _parse_line_items(raw_json: str) -> list[LineItem]:
 
 def compute_pnl_totals(rows: Sequence[sqlite3.Row]) -> tuple[float, float, float]:
     """Compute (total_revenue, total_expenses, net_profit) in NPR from transaction rows."""
-    total_revenue = round(
-        sum(float(r["total_amount"]) for r in rows if str(r["type"]) == "sale"),
-        2,
-    )
-    total_expenses = round(
-        sum(
-            float(r["total_amount"])
-            for r in rows
-            if str(r["type"]) in ("purchase", "expense")
-        ),
-        2,
-    )
+    total_revenue = 0.0
+    total_expenses = 0.0
+    for row in rows:
+        amount = float(row["total_amount"])
+        notes = str(row["audit_notes"])
+        if notes.startswith("[Sales Return]"):
+            total_revenue -= amount
+        elif notes.startswith("[Purchase Return]"):
+            total_expenses -= amount
+        elif row["type"] == "sale" or notes.startswith("[Other Income]"):
+            total_revenue += amount
+        elif row["type"] in ("purchase", "expense"):
+            total_expenses += amount
+    total_revenue = round(total_revenue, 2)
+    total_expenses = round(total_expenses, 2)
     net_profit = round(total_revenue - total_expenses, 2)
     return (total_revenue, total_expenses, net_profit)
 
@@ -408,7 +681,7 @@ def get_loan_readiness_report(db_path: Path) -> LoanReadinessResponse:
     with db_session(db_path) as conn:
         tx_rows = conn.execute(
             """
-            SELECT type, total_amount, audit_status, bill_number, vendor_or_customer
+            SELECT type, total_amount, audit_notes, audit_status, bill_number, vendor_or_customer
             FROM transactions
             """
         ).fetchall()

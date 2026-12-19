@@ -1,3 +1,4 @@
+import { PartySpace } from './PartySpace';
 import { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Plus, Search, Star, Trash2, Users } from 'lucide-react';
@@ -7,7 +8,7 @@ import {
   type PartyContact,
   type PartyRole,
 } from '../../utils/aastraEngine';
-import { EASE_SMOOTH } from '../MotionPrimitives';
+import { EASE_SMOOTH } from '../common/MotionPrimitives';
 
 interface PartiesTabProps {
   parties: PartyContact[];
@@ -35,6 +36,8 @@ export function PartiesTab({
   onDeleteParty,
 }: PartiesTabProps) {
   const [filter, setFilter] = useState<PartyFilter>('All');
+  const [selectedId, setSelectedId] = useState('');
+  const selected = parties.find(p => p.id === selectedId);
   const [query, setQuery] = useState('');
 
   const [name, setName] = useState('');
@@ -50,7 +53,7 @@ export function PartiesTab({
       const key = (entry.partyName || '').trim().toLowerCase();
       if (!key) continue;
       const prev = map.get(key) ?? { count: 0, total: 0 };
-      map.set(key, { count: prev.count + 1, total: prev.total + entry.amount });
+      map.set(key, { count: prev.count + 1, total: prev.total + (entry.isPayment ? 0 : entry.category.endsWith('Return') ? -entry.amount : entry.amount) });
     }
     return map;
   }, [ledger]);
@@ -92,6 +95,7 @@ export function PartiesTab({
 
   return (
     <section className="bg-white border border-[#dde4ea] squircle-lg p-5 sm:p-6 space-y-5 flex-1 shadow-[0_8px_28px_-22px_rgba(16,27,34,0.16)]">
+      {selected && <PartySpace party={selected} ledger={ledger} onClose={() => setSelectedId('')} />}
       {/* Header Row */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
@@ -203,11 +207,12 @@ export function PartiesTab({
             return (
               <motion.article
                 key={party.id}
+                onClick={e => { if (!(e.target as Element).closest('button')) setSelectedId(party.id); }}
                 layout
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.2, ease: EASE_SMOOTH }}
-                className={`p-4 squircle-md border flex flex-col justify-between gap-3 transition-colors ${
+                className={`cursor-pointer p-4 squircle-md border flex flex-col justify-between gap-3 transition-colors ${
                   party.isFavorite
                     ? 'bg-[#fffdf6] border-[#ead7a1]'
                     : 'bg-[#f9fbfc] border-[#e5ecf1]'
@@ -217,7 +222,7 @@ export function PartiesTab({
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <h3 className="font-display text-[15px] font-semibold text-[#101b22] truncate">
-                        {party.name}
+                        <button type="button" className="cursor-pointer hover:underline" onClick={() => setSelectedId(party.id)}>{party.name}</button>
                       </h3>
                       <span
                         className={`px-2 py-0.5 squircle-btn text-[11px] font-medium ${

@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS inventory (
     updated_at TEXT NOT NULL
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_inventory_name_ci
+    ON inventory (LOWER(TRIM(name)));
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_inventory_sku_ci
+    ON inventory (LOWER(TRIM(sku)));
+
 CREATE TABLE IF NOT EXISTS customers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
@@ -32,6 +38,8 @@ CREATE TABLE IF NOT EXISTS customers (
     total_purchases REAL NOT NULL DEFAULT 0.0,
     total_paid REAL NOT NULL DEFAULT 0.0,
     notes TEXT NOT NULL DEFAULT '',
+    party_type TEXT NOT NULL DEFAULT 'customer' CHECK (party_type IN ('customer', 'retailer')),
+    is_favorite INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1)),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -89,7 +97,6 @@ CREATE TABLE IF NOT EXISTS pending_actions (
     action_type TEXT NOT NULL CHECK (
         action_type IN (
             'update_stock',
-            'bulk_update_stock',
             'log_sale',
             'record_payment',
             'send_message',
@@ -162,6 +169,22 @@ def init_schema(conn: sqlite3.Connection) -> None:
     """Create all AASTRA SQLite tables if they do not yet exist."""
     conn.executescript(SCHEMA_SQL)
     conn.execute("PRAGMA foreign_keys = ON;")
+    _add_missing_customer_columns(conn)
+
+
+def _add_missing_customer_columns(conn: sqlite3.Connection) -> None:
+    """Additively migrate databases created before party type and favourites existed."""
+    existing = {str(row[1]) for row in conn.execute("PRAGMA table_info(customers)")}
+    if "party_type" not in existing:
+        conn.execute(
+            "ALTER TABLE customers ADD COLUMN party_type TEXT NOT NULL DEFAULT 'customer' "
+            "CHECK (party_type IN ('customer', 'retailer'))"
+        )
+    if "is_favorite" not in existing:
+        conn.execute(
+            "ALTER TABLE customers ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (is_favorite IN (0, 1))"
+        )
 
 
 def check_database_health(db_path: Path) -> bool:

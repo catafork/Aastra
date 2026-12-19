@@ -15,7 +15,7 @@ export const WALKTHROUGH_BUSINESS_TYPES = [
   'Service Studio',
 ] as const;
 
-// Synchronized verbatim with firebase-blueprint.json & firestore.rules
+// Input sanitization and field validation helpers
 export const FIELD_LIMITS = {
   username: { min: 3, max: 32, pattern: /^[a-zA-Z0-9._-]+$/ },
   businessName: { min: 2, max: 100 },

@@ -23,10 +23,10 @@ def test_business_pulse_suggestions_cover_all_real_db_signals(client: TestClient
     summary = data["summary"]
     assert summary["total_suggestions"] >= 4
     assert summary["high_priority_count"] >= 1
-    assert summary["low_stock_items_count"] == 4
-    assert summary["unresolved_discrepancies_count"] == 1
-    assert summary["open_udharo_customers_count"] == 2
-    assert summary["total_udharo_receivable_npr"] == 12600.0
+    assert summary["low_stock_items_count"] == 2
+    assert summary["unresolved_discrepancies_count"] == 0
+    assert summary["open_udharo_customers_count"] == 1
+    assert summary["total_udharo_receivable_npr"] == 1450.0
 
     suggestions = data["suggestions"]
     assert len(suggestions) == summary["total_suggestions"]
@@ -37,21 +37,17 @@ def test_business_pulse_suggestions_cover_all_real_db_signals(client: TestClient
     assert ranks == sorted(ranks)
 
     categories = {card["category"] for card in suggestions}
-    assert {"bill_discrepancy", "low_stock", "udharo_collection", "top_mover"}.issubset(categories)
+    assert {"low_stock", "udharo_collection", "top_mover"}.issubset(categories)
 
-    # Discrepancy card references the seeded flagged bill.
-    discrepancy_cards = [c for c in suggestions if c["category"] == "bill_discrepancy"]
-    assert any("BILL-HBD-2026-041" in c["description"] for c in discrepancy_cards)
-
-    # Udharo cards prioritize highest/oldest balance (Himalayan Mart Rs. 7,800).
+    # Udharo cards prioritize Sita Kirana Store (Rs. 1,450).
     udharo_cards = [c for c in suggestions if c["category"] == "udharo_collection"]
-    assert udharo_cards[0]["title"].startswith("Collect Udharo from Himalayan Mart")
-    assert udharo_cards[0]["metrics"]["udharo_balance_npr"] == 7800.0
+    assert udharo_cards[0]["title"].startswith("Collect Udharo from Sita Kirana Store")
+    assert udharo_cards[0]["metrics"]["udharo_balance_npr"] == 1450.0
 
-    # Low-stock cards include Refined Sugar Sack 50kg and Wai Wai Chicken Noodles Carton.
+    # Low-stock cards include Wai Wai Noodles and Cooking Oil.
     low_stock_titles = " ".join(c["title"] for c in suggestions if c["category"] == "low_stock")
-    assert "Refined Sugar Sack 50kg" in low_stock_titles
-    assert "Wai Wai Chicken Noodles Carton" in low_stock_titles
+    assert "Wai Wai Noodles" in low_stock_titles
+    assert "Cooking Oil" in low_stock_titles
 
     # Top-mover cards reflect confirmed sales from SQLite.
     top_mover_cards = [c for c in suggestions if c["category"] == "top_mover"]
@@ -62,20 +58,20 @@ def test_business_pulse_suggestions_cover_all_real_db_signals(client: TestClient
 
 def test_business_pulse_reacts_immediately_to_live_db_changes(client: TestClient) -> None:
     """Confirming a restock and a new Udharo sale immediately updates Business Pulse suggestions."""
-    # 1. Restock Wai Wai Chicken Noodles Carton above its reorder threshold (8 -> 30).
+    # 1. Restock Wai Wai Noodles above its reorder threshold (12 -> 34).
     restock_chat = client.post(
         "/api/chat",
-        json={"message": "Add 22 cartons of Wai Wai Chicken Noodles Carton"},
+        json={"message": "Add 22 packets of Wai Wai Noodles"},
     )
     assert restock_chat.status_code == 200
     action_id = restock_chat.json()["pending_action"]["id"]
     confirm_restock = client.post(f"/api/actions/{action_id}/confirm")
     assert confirm_restock.status_code == 200
 
-    # 2. Record a new Udharo sale for Ramesh (12 packs of Frooti = Rs. 1,440).
+    # 2. Record a new Udharo sale for Ramesh Traders (12 packs of Frooti = Rs. 1,440).
     sale_chat = client.post(
         "/api/chat",
-        json={"message": "Ramesh took 12 packs of Frooti on udharo"},
+        json={"message": "Ramesh Traders took 12 packs of Frooti on udharo"},
     )
     assert sale_chat.status_code == 200
     sale_action_id = sale_chat.json()["pending_action"]["id"]
@@ -86,20 +82,20 @@ def test_business_pulse_reacts_immediately_to_live_db_changes(client: TestClient
     assert resp.status_code == 200
     data = resp.json()
 
-    # Low stock count dropped from 4 to 3 and Wai Wai is no longer flagged low stock.
-    assert data["summary"]["low_stock_items_count"] == 3
+    # Low stock count dropped from 2 to 1 and Wai Wai Noodles is no longer flagged low stock.
+    assert data["summary"]["low_stock_items_count"] == 1
     low_stock_titles = " ".join(
         c["title"] for c in data["suggestions"] if c["category"] == "low_stock"
     )
-    assert "Wai Wai Chicken Noodles Carton" not in low_stock_titles
+    assert "Wai Wai Noodles" not in low_stock_titles
 
-    # Udharo receivable grew from Rs. 12,600 to Rs. 14,040 and Ramesh now has an Udharo card.
-    assert data["summary"]["open_udharo_customers_count"] == 3
-    assert data["summary"]["total_udharo_receivable_npr"] == 14040.0
+    # Udharo receivable grew from Rs. 1,450 to Rs. 2,890 and Ramesh Traders now has an Udharo card.
+    assert data["summary"]["open_udharo_customers_count"] == 2
+    assert data["summary"]["total_udharo_receivable_npr"] == 2890.0
     udharo_titles = " ".join(
         c["title"] for c in data["suggestions"] if c["category"] == "udharo_collection"
     )
-    assert "Ramesh" in udharo_titles
+    assert "Ramesh Traders" in udharo_titles
 
 
 def test_supplier_research_returns_nepal_catalog_and_logs_to_sqlite(
@@ -113,10 +109,10 @@ def test_supplier_research_returns_nepal_catalog_and_logs_to_sqlite(
 
     assert data["query"] == "Wai Wai"
     assert data["matched_inventory_item"] is not None
-    assert data["matched_inventory_item"]["name"] == "Wai Wai Chicken Noodles Carton"
+    assert data["matched_inventory_item"]["name"] == "Wai Wai Noodles"
     assert data["recommended_reorder_quantity"] > 0
-    assert data["unit"] == "cartons"
-    assert data["current_unit_cost_npr"] == 520.0
+    assert data["unit"] == "packet"
+    assert data["current_unit_cost_npr"] == 18.0
     assert len(data["suppliers"]) >= 2
 
     # Suppliers are sorted by estimated_total_npr ascending.
@@ -194,7 +190,7 @@ def test_brain_chat_uses_live_business_pulse_and_supplier_research(
 
     supplier_chat = client.post(
         "/api/voice",
-        json={"transcript": "Compare supplier prices for Frooti Mango Pack"},
+        json={"transcript": "Compare supplier prices for Frooti Pack"},
     )
     assert supplier_chat.status_code == 200
     sup_data = supplier_chat.json()
@@ -214,15 +210,18 @@ def test_brain_chat_uses_live_business_pulse_and_supplier_research(
 
 def test_zero_cost_and_out_of_stock_edge_cases(client: TestClient) -> None:
     """Zero-cost items avoid bogus negative savings, and zero-stock items get high priority."""
-    csv_bytes = b"Product,Qty,Reorder Level\nZero Cost Widget,0 pcs,0\n"
-    upload_resp = client.post(
-        "/api/inventory/upload-sheet",
-        files={"file": ("zero_cost.csv", csv_bytes, "text/csv")},
+    created = client.post(
+        "/api/inventory",
+        json={
+            "name": "Zero Cost Widget",
+            "quantity": 0,
+            "unit": "pcs",
+            "reorder_threshold": 0,
+            "unit_cost": 0,
+            "selling_price": 50,
+        },
     )
-    assert upload_resp.status_code == 200
-    action_id = upload_resp.json()["pending_action"]["id"]
-    confirm_resp = client.post(f"/api/actions/{action_id}/confirm")
-    assert confirm_resp.status_code == 200
+    assert created.status_code == 201
 
     # Supplier research on a zero-cost item must not report negative savings vs Rs. 0.
     research_resp = client.get("/api/suppliers/research", params={"item": "Zero Cost Widget"})

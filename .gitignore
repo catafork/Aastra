@@ -1,6 +1,7 @@
 # Secrets
 .env
 .env.*
+!.env.example
 *.key
 *.pem
 
@@ -52,3 +53,7 @@ Gemfile.lock
 # OS junk
 Thumbs.db
 .DS_Store
+
+# Local account and session data
+/data/
+*.db.workspaces/

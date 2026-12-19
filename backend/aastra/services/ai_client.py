@@ -147,6 +147,70 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "add_inventory_item",
+            "description": (
+                "Stage a Pending Action to add a brand-new Inventory Item that does not "
+                "yet exist in the factory inventory."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "quantity": {"type": "number"},
+                    "unit": {"type": "string"},
+                    "selling_price": {"type": "number"},
+                    "unit_cost": {"type": "number"},
+                    "category": {"type": "string"},
+                    "reorder_threshold": {"type": "number"},
+                    "supplier_name": {"type": "string"},
+                },
+                "required": ["name", "quantity"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "log_purchase",
+            "description": (
+                "Stage a Pending Action to record a supplier purchase (restock) and increment "
+                "stock if the item matches existing inventory."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "vendor_name": {"type": "string"},
+                    "item_name": {"type": "string"},
+                    "quantity": {"type": "number"},
+                    "total_amount": {"type": "number"},
+                    "unit_price": {"type": "number"},
+                },
+                "required": ["vendor_name", "total_amount"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "log_expense",
+            "description": (
+                "Stage a Pending Action to record a factory operating expense in NPR "
+                "(e.g., electricity, rent, repair, delivery fuel)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string"},
+                    "amount": {"type": "number"},
+                    "vendor_name": {"type": "string"},
+                },
+                "required": ["description", "amount"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "draft_message",
             "description": "Stage a Pending Action to send a WhatsApp, Email, or local message.",
             "parameters": {
@@ -174,10 +238,44 @@ class ToolDecision:
     direct_reply: str | None = None
 
 
+_GENERIC_ITEM_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "pack",
+        "packs",
+        "packet",
+        "packets",
+        "box",
+        "boxes",
+        "carton",
+        "cartons",
+        "case",
+        "cases",
+        "piece",
+        "pieces",
+        "pcs",
+        "unit",
+        "units",
+        "sack",
+        "sacks",
+        "bag",
+        "bags",
+        "bottle",
+        "bottles",
+        "display",
+        "classic",
+        "shipping",
+        "hot",
+        "and",
+        "the",
+    }
+)
+
+
 def _match_inventory_item(
     message: str, inventory_items: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
     lowered = message.lower()
+    message_words = set(re.findall(r"[a-z0-9]+", lowered))
     best_item: dict[str, Any] | None = None
     best_score = 0
 
@@ -187,8 +285,12 @@ def _match_inventory_item(
         if name in lowered or sku in lowered:
             return item
 
-        tokens = [tok for tok in re.findall(r"[a-z0-9]+", name) if len(tok) >= 3]
-        score = sum(1 for tok in tokens if tok in lowered)
+        tokens = [
+            tok
+            for tok in re.findall(r"[a-z0-9]+", name)
+            if len(tok) >= 3 and tok not in _GENERIC_ITEM_STOPWORDS
+        ]
+        score = sum(1 for tok in tokens if tok in message_words)
         if score > best_score:
             best_score = score
             best_item = item
@@ -309,6 +411,83 @@ def _mock_decide(
             },
         )
 
+    # 1b. Supplier purchase intent ("we bought 10 boxes of tea from Metro Traders for 4500")
+    we_purchase_match = re.match(
+        r"^\s*(?:we|i)\s+(?:bought|purchased|ordered)\s+(.+)$",
+        message,
+        flags=re.IGNORECASE,
+    )
+    if (we_purchase_match or lowered.startswith("purchase ")) and len(numbers) >= 1:
+        from_match = re.search(
+            r"\bfrom\s+([A-Za-z0-9][A-Za-z0-9\s.&'-]{1,45}?)(?:\s+(?:for|at|worth)\b|[.!?]?$)",
+            message,
+            flags=re.IGNORECASE,
+        )
+        vendor_name = (
+            from_match.group(1).strip()
+            if from_match
+            else (str(matched_item["supplier_name"]) if matched_item else "Local Supplier")
+        )
+        explicit_price_match = re.search(
+            r"(?:for|worth|total|rs\.?|npr|₹)\s*(?:rs\.?|npr|₹)?\s*([\d,]+(?:\.\d+)?)",
+            message,
+            flags=re.IGNORECASE,
+        )
+        qty = numbers[0] if len(numbers) >= 2 else 1.0
+        total_amount = (
+            float(explicit_price_match.group(1).replace(",", ""))
+            if explicit_price_match
+            else numbers[-1]
+        )
+        item_name = str(matched_item["name"]) if matched_item else "Supplier Stock Purchase"
+        return ToolDecision(
+            tool_name="log_purchase",
+            arguments={
+                "vendor_name": vendor_name,
+                "item_name": item_name,
+                "quantity": qty,
+                "total_amount": total_amount,
+            },
+        )
+
+    # 1c. Factory operating expense intent ("paid 2400 for electricity bill", "add 650 shop repair expense")
+    if (
+        matched_customer is None
+        and matched_item is None
+        and len(numbers) >= 1
+        and any(
+            kw in lowered
+            for kw in (
+                "expense",
+                "electricity",
+                "rent",
+                "repair",
+                "utility",
+                "fuel",
+                "salary",
+                "maintenance",
+                "paid ",
+            )
+        )
+        and not any(kw in lowered for kw in ("revenue", "profit", "summary", "financial"))
+    ):
+        desc = re.sub(
+            r"\b(add|log|record|paid|pay|for|expense|rs\.?|npr|rupees?)\b",
+            " ",
+            message,
+            flags=re.IGNORECASE,
+        )
+        desc = re.sub(r"\b\d[\d,]*(?:\.\d+)?\b", " ", desc)
+        desc = re.sub(r"\s+", " ", desc).strip(" .,:;-") or "Factory Operating Expense"
+        return ToolDecision(
+            tool_name="log_expense",
+            arguments={
+                "description": desc[0].upper() + desc[1:],
+                "amount": numbers[0],
+                "vendor_name": desc[0].upper() + desc[1:],
+            },
+        )
+
     # 2. Sale logging intent (paid / partial / udharo)
     sale_verbs = ("took", "bought", "purchased", "sold", "picked up", "ordered")
     is_sale = any(verb in lowered for verb in sale_verbs) and matched_item is not None and len(numbers) >= 1
@@ -366,7 +545,7 @@ def _mock_decide(
             },
         )
 
-    # 4. Stock update intent
+    # 4. Stock update intent (existing inventory item)
     if matched_item is not None and len(numbers) >= 1:
         if any(kw in lowered for kw in ("set ", "update ", "change ")) and " to " in lowered:
             return ToolDecision(
@@ -392,6 +571,53 @@ def _mock_decide(
                     "delta": -numbers[0],
                 },
             )
+
+    # 4b. Add brand-new inventory item intent ("Add 10 packets of biscuits to inventory")
+    if (
+        matched_item is None
+        and len(numbers) >= 1
+        and re.match(r"^\s*(?:add|create|new|stock|insert|register)\b", lowered)
+    ):
+        unit_words = (
+            "packets|packet|packs|pack|boxes|box|cartons|carton|cases|case|"
+            "pieces|piece|pcs|units|unit|sacks|sack|bags|bag|bottles|bottle|"
+            "kg|kgs|liters|litres|grams|g|ml|l|jars|jar|cans|can|tins|tin"
+        )
+        new_item_match = re.search(
+            rf"\b(\d+(?:\.\d+)?)\s+(?:({unit_words})\s+)?(?:of\s+)?([A-Za-z][A-Za-z0-9\s&'/-]{{1,60}})",
+            message,
+            flags=re.IGNORECASE,
+        )
+        if new_item_match:
+            qty = float(new_item_match.group(1))
+            unit = (new_item_match.group(2) or "units").strip().lower()
+            raw_name = new_item_match.group(3).strip()
+            price_val = 0.0
+            price_match = re.search(
+                r"\s+(?:at|for|price|@)\s*(?:rs\.?|npr|₹)?\s*([\d,]+(?:\.\d+)?)\b.*$",
+                raw_name,
+                flags=re.IGNORECASE,
+            )
+            if price_match:
+                price_val = float(price_match.group(1).replace(",", ""))
+                raw_name = raw_name[: price_match.start()].strip()
+            raw_name = re.sub(
+                r"\s+(?:to|into|in)\s+(?:the\s+)?(?:inventory|stock|warehouse|catalog)\b.*$",
+                "",
+                raw_name,
+                flags=re.IGNORECASE,
+            ).strip(" .,:;-")
+            if len(raw_name) >= 2:
+                clean_name = " ".join(w.capitalize() for w in raw_name.split())
+                return ToolDecision(
+                    tool_name="add_inventory_item",
+                    arguments={
+                        "name": clean_name,
+                        "quantity": qty,
+                        "unit": unit,
+                        "selling_price": price_val,
+                    },
+                )
 
     # 5. Read-only queries
     if any(
@@ -514,10 +740,19 @@ class AIClient:
 
     def _call_openai_compatible(self, message: str, *, system_context: str) -> ToolDecision:
         """Call a Cloud or Local OpenAI-compatible endpoint strictly as an HTTP client."""
+        if self._settings.llm_provider == "cloud" and not self._settings.llm_api_key.strip():
+            return ToolDecision(
+                tool_name=None,
+                direct_reply=(
+                    "Cloud AI mode is enabled, but LLM_API_KEY is empty in backend/.env. "
+                    "Add your API key and restart the server, or set LLM_PROVIDER=mock."
+                ),
+            )
+
         base_url = self._settings.llm_base_url.rstrip("/")
         url = f"{base_url}/chat/completions"
 
-        request_body = {
+        request_body: dict[str, Any] = {
             "model": self._settings.llm_model,
             "messages": [
                 {"role": "system", "content": system_context},
@@ -532,16 +767,53 @@ class AIClient:
         if self._settings.llm_api_key:
             headers["Authorization"] = f"Bearer {self._settings.llm_api_key}"
 
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(request_body).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
+        def _post(body: dict[str, Any]) -> str:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw_bytes: bytes = resp.read()
+                return raw_bytes.decode("utf-8")
 
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw_data = resp.read().decode("utf-8")
+            raw_data = _post(request_body)
+        except urllib.error.HTTPError as exc:
+            err_detail = ""
+            try:
+                err_detail = exc.read().decode("utf-8", errors="ignore")[:240]
+            except OSError:
+                err_detail = ""
+            # Some OpenAI-compatible gateways reject explicit tool_choice; retry once without it.
+            if exc.code == 400 and "tool_choice" in err_detail.lower():
+                fallback_body = dict(request_body)
+                fallback_body.pop("tool_choice", None)
+                try:
+                    raw_data = _post(fallback_body)
+                except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
+                    return ToolDecision(
+                        tool_name=None,
+                        direct_reply=(
+                            f"The {self._settings.llm_provider} AI provider rejected the request "
+                            f"(HTTP {exc.code}). Check LLM_MODEL and LLM_BASE_URL in backend/.env."
+                        ),
+                    )
+            else:
+                hint = (
+                    "Check that your LLM_API_KEY in backend/.env is valid."
+                    if exc.code in (401, 403)
+                    else (
+                        "Rate limit reached on your AI provider. Wait a moment and try again."
+                        if exc.code == 429
+                        else "Check LLM_MODEL and LLM_BASE_URL in backend/.env."
+                    )
+                )
+                return ToolDecision(
+                    tool_name=None,
+                    direct_reply=f"AI provider returned HTTP {exc.code}. {hint}",
+                )
         except (urllib.error.URLError, TimeoutError):
             return ToolDecision(
                 tool_name=None,
@@ -605,6 +877,17 @@ class AIClient:
         content_type: str,
     ) -> ExtractedBillData:
         """Call the configured OpenAI-compatible Vision model to extract Bill JSON."""
+        if not _has_valid_image_magic(file_bytes):
+            raise HTTPException(
+                status_code=400,
+                detail="This file is not a readable image. Please upload a clear PNG, JPG, or WEBP photo of the bill.",
+            )
+        if self._settings.llm_provider == "cloud" and not self._settings.llm_api_key.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Cloud Vision AI is selected, but LLM_API_KEY is missing in backend/.env.",
+            )
+
         base_url = self._settings.llm_base_url.rstrip("/")
         url = f"{base_url}/chat/completions"
 
@@ -650,6 +933,13 @@ class AIClient:
         try:
             with urllib.request.urlopen(req, timeout=45) as resp:
                 raw_data = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            hint = (
+                "Check your LLM_API_KEY in backend/.env."
+                if exc.code in (401, 403)
+                else f"Vision provider returned HTTP {exc.code}. Check VISION_MODEL in backend/.env."
+            )
+            raise HTTPException(status_code=502, detail=hint) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             raise HTTPException(
                 status_code=502,
@@ -671,11 +961,31 @@ class AIClient:
         return _parse_extracted_bill_json(content)
 
 
+def _has_valid_image_magic(file_bytes: bytes) -> bool:
+    """Return True if file_bytes starts with a recognized image header."""
+    if len(file_bytes) < 8:
+        return False
+    if file_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if file_bytes.startswith(b"\xff\xd8\xff"):
+        return True
+    if file_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    if len(file_bytes) >= 12 and file_bytes[:4] == b"RIFF" and file_bytes[8:12] == b"WEBP":
+        return True
+    return bool(file_bytes.startswith(b"BM"))
+
+
 def _to_optional_float(value: Any) -> float | None:
     if value is None or value == "":
         return None
-    try:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
+    cleaned = re.sub(r"(?:rs\.?|npr|₹|,)", "", str(value), flags=re.IGNORECASE).strip()
+    if not cleaned:
+        return None
+    try:
+        return float(cleaned)
     except (TypeError, ValueError):
         return None
 
@@ -767,38 +1077,38 @@ def _mock_extract_bill(*, file_bytes: bytes, filename: str) -> ExtractedBillData
 
     if "duplicate_no_num" in lowered:
         return ExtractedBillData(
-            vendor_name="CG Foods Wholesale Hub",
+            vendor_name="Himalayan Beverage Distributors",
             bill_number=None,
-            bill_date="2026-12-08",
+            bill_date="2026-12-13",
             line_items=[
                 ExtractedBillLineItem(
-                    name="Wai Wai Chicken Noodles Carton",
+                    name="Frooti Pack",
                     quantity=20.0,
-                    unit_price=520.0,
-                    printed_line_total=10400.0,
+                    unit_price=95.0,
+                    printed_line_total=1900.0,
                 )
             ],
-            printed_subtotal=10400.0,
+            printed_subtotal=1900.0,
             tax=0.0,
-            printed_total=10400.0,
+            printed_total=1900.0,
         )
 
     if "duplicate" in lowered:
         return ExtractedBillData(
-            vendor_name="CG Foods Wholesale Hub",
-            bill_number="BILL-CG-2026-019",
-            bill_date="2026-12-08",
+            vendor_name="Himalayan Beverage Distributors",
+            bill_number="BILL-HBD-2026-019",
+            bill_date="2026-12-13",
             line_items=[
                 ExtractedBillLineItem(
-                    name="Wai Wai Chicken Noodles Carton",
+                    name="Frooti Pack",
                     quantity=20.0,
-                    unit_price=520.0,
-                    printed_line_total=10400.0,
+                    unit_price=95.0,
+                    printed_line_total=1900.0,
                 )
             ],
-            printed_subtotal=10400.0,
+            printed_subtotal=1900.0,
             tax=0.0,
-            printed_total=10400.0,
+            printed_total=1900.0,
         )
 
     if "missing" in lowered:
@@ -808,7 +1118,7 @@ def _mock_extract_bill(*, file_bytes: bytes, filename: str) -> ExtractedBillData
             bill_date=None,
             line_items=[
                 ExtractedBillLineItem(
-                    name="Frooti Mango Pack",
+                    name="Frooti Pack",
                     quantity=10.0,
                     unit_price=95.0,
                     printed_line_total=950.0,
@@ -826,7 +1136,7 @@ def _mock_extract_bill(*, file_bytes: bytes, filename: str) -> ExtractedBillData
             bill_date="2026-12-16",
             line_items=[
                 ExtractedBillLineItem(
-                    name="Frooti Mango Pack",
+                    name="Frooti Pack",
                     quantity=20.0,
                     unit_price=95.0,
                     printed_line_total=1900.0,
@@ -837,33 +1147,52 @@ def _mock_extract_bill(*, file_bytes: bytes, filename: str) -> ExtractedBillData
             printed_total=1900.0,
         )
 
-    # Default realistic Nepal supplier bill matching the seeded flagged bill BILL-HBD-2026-041
-    # (printed Rs. 12,500 vs computed Rs. 11,400, off by Rs. 1,100) with Smart Split items.
-    return ExtractedBillData(
-        vendor_name="Himalayan Beverage Distributors",
-        bill_number="BILL-HBD-2026-041",
-        bill_date="2026-12-14",
-        line_items=[
-            ExtractedBillLineItem(
-                name="Frooti Mango Pack",
-                quantity=100.0,
-                unit_price=95.0,
-                printed_line_total=10000.0,  # Intentional error: 100 * 95 = 9,500
+    # Explicit demo/test fixture filenames return a sample Nepal supplier bill with a math error
+    # (printed Rs. 12,500 vs computed Rs. 11,580) and Smart Split matched + unmatched items.
+    demo_fixture_names = ("supplier_bill", "demo_bill", "sample_bill", "bill_a", "bill_b")
+    if any(token in lowered for token in demo_fixture_names):
+        return ExtractedBillData(
+            vendor_name="Himalayan Beverage Distributors",
+            bill_number="BILL-HBD-2026-041",
+            bill_date="2026-12-14",
+            line_items=[
+                ExtractedBillLineItem(
+                    name="Frooti Pack",
+                    quantity=100.0,
+                    unit_price=95.0,
+                    printed_line_total=10000.0,  # Intentional error: 100 * 95 = 9,500
+                ),
+                ExtractedBillLineItem(
+                    name="Cooking Oil",
+                    quantity=6.0,
+                    unit_price=240.0,
+                    printed_line_total=1440.0,
+                ),
+                ExtractedBillLineItem(
+                    name="Plastic Delivery Crate Deposit",
+                    quantity=2.0,
+                    unit_price=320.0,
+                    printed_line_total=640.0,
+                ),
+            ],
+            printed_subtotal=12080.0,
+            tax=0.0,
+            printed_total=12500.0,  # Intentional error: computed 11,580 vs printed 12,500
+        )
+
+    if not _has_valid_image_magic(file_bytes):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Could not read this file as a valid bill image. Please upload a clear "
+                "PNG, JPG, or WEBP photo of the paper bill."
             ),
-            ExtractedBillLineItem(
-                name="Real Apple Juice 1L",
-                quantity=6.0,
-                unit_price=210.0,
-                printed_line_total=1260.0,
-            ),
-            ExtractedBillLineItem(
-                name="Plastic Delivery Crate Deposit",
-                quantity=2.0,
-                unit_price=320.0,
-                printed_line_total=640.0,
-            ),
-        ],
-        printed_subtotal=11900.0,
-        tax=0.0,
-        printed_total=12500.0,  # Intentional error: computed 11,400 vs printed 12,500 (off by 1,100)
+        )
+
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            "Offline mock mode cannot read real bill photos. Add your Cloud AI key in "
+            "backend/.env (LLM_PROVIDER=cloud) and restart to scan real paper bills."
+        ),
     )

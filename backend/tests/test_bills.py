@@ -143,13 +143,13 @@ def test_smart_split_previews_matched_stock_and_unmatched_items_without_mutating
         "bill_date": "2026-12-16",
         "line_items": [
             {
-                "name": "frooti mango pack",  # Case-insensitive match (seeded qty: 48)
+                "name": "frooti pack",  # Case-insensitive match (seeded qty: 48)
                 "quantity": 10,
                 "unit_price": 95.0,
                 "printed_line_total": 950.0,
             },
             {
-                "name": "Frooti Mango Pack",  # Second line for same SKU (+5 -> total +15 -> 63)
+                "name": "Frooti Pack",  # Second line for same SKU (+5 -> total +15 -> 63)
                 "quantity": 5,
                 "unit_price": 95.0,
                 "printed_line_total": 475.0,
@@ -203,7 +203,6 @@ def test_confirm_record_bill_updates_stock_resolves_discrepancy_and_keeps_skus_c
     client: TestClient,
 ) -> None:
     """Confirming a staged bill saves corrected total, restocks matched items, and resolves alerts."""
-    # Upload default mock bill (matches seeded flagged BILL-HBD-2026-041 with Smart Split items).
     upload_resp = client.post(
         "/api/bills/upload",
         files={"file": ("supplier_bill.jpg", b"fake-jpeg-bytes", "image/jpeg")},
@@ -211,7 +210,7 @@ def test_confirm_record_bill_updates_stock_resolves_discrepancy_and_keeps_skus_c
     assert upload_resp.status_code == 200
     upload_body = upload_resp.json()
     action_id = upload_body["pending_action"]["id"]
-    assert upload_body["audit"]["resolves_flagged_transaction_id"] is not None
+    assert upload_body["audit"]["has_errors"] is True
     assert upload_body["audit"]["is_duplicate"] is False
 
     # Confirm in 1 click (no body required).
@@ -223,29 +222,28 @@ def test_confirm_record_bill_updates_stock_resolves_discrepancy_and_keeps_skus_c
     _assert_clean_tts(confirm_body["tts_text"])
     assert confirm_body["dashboard_state"] is not None
 
-    # Inventory count stayed at 10 (no junk SKU created for Plastic Delivery Crate Deposit).
+    # Inventory count stayed at 5 (no junk SKU created for Plastic Delivery Crate Deposit).
     inv_resp = client.get("/api/inventory").json()
-    assert inv_resp["summary"]["total_items"] == 10
+    assert inv_resp["summary"]["total_items"] == 5
     items_by_name = {
         item["name"]: item
         for group in inv_resp["categories"]
         for item in group["items"]
     }
-    assert items_by_name["Frooti Mango Pack"]["quantity"] == 148.0
-    assert items_by_name["Real Apple Juice 1L"]["quantity"] == 18.0
-    assert items_by_name["Real Apple Juice 1L"]["is_low_stock"] is False
+    assert items_by_name["Frooti Pack"]["quantity"] == 148.0
+    assert items_by_name["Cooking Oil"]["quantity"] == 16.0
+    assert items_by_name["Cooking Oil"]["is_low_stock"] is False
 
-    # Seeded bill_discrepancy alert and Real Apple Juice low_stock alert are both resolved!
+    # Cooking Oil low_stock alert is resolved!
     alerts_resp = client.get("/api/alerts").json()
-    assert alerts_resp["summary"]["by_type"].get("bill_discrepancy", 0) == 0
-    assert not any("Real Apple Juice" in a["message"] for a in alerts_resp["alerts"])
+    assert not any("Cooking Oil" in a["message"] for a in alerts_resp["alerts"])
 
-    # Search Finance for BILL-HBD-2026-041: single corrected transaction with Rs. 11,400 total.
+    # Search Finance for BILL-HBD-2026-041: single corrected transaction with Rs. 11,580 total.
     search_resp = client.get("/api/search", params={"q": "BILL-HBD-2026-041"}).json()
     finance_hits = search_resp["spaces"]["finance"]
     assert len(finance_hits) == 1
     assert finance_hits[0]["audit_status"] == "corrected"
-    assert finance_hits[0]["total_amount"] == 11400.0
+    assert finance_hits[0]["total_amount"] == 11580.0
 
     # Double confirm is cleanly rejected with 409.
     dup_confirm = client.post(f"/api/actions/{action_id}/confirm")

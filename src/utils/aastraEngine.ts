@@ -20,6 +20,9 @@ export const LEDGER_CATEGORIES: LedgerCategory[] = [
 export type PartyRole = 'Customer' | 'Retailer';
 
 export interface PartyContact {
+  balance?: number;
+  totalPaid?: number;
+  totalPurchases?: number;
   id: string;
   name: string;
   role: PartyRole;
@@ -29,6 +32,8 @@ export interface PartyContact {
 }
 
 export interface InventoryItem {
+  unitCost?: number;
+  unit?: string;
   id: string;
   sku: string;
   name: string;
@@ -40,12 +45,16 @@ export interface InventoryItem {
 }
 
 export interface LedgerEntry {
+  paidAmount?: number;
+  isPayment?: boolean;
+  customerId?: string;
+  items?: Array<{unit?: string; name: string; quantity: number; unit_price: number; total: number}>;
   id: string;
   date: string;
   description: string;
   category: LedgerCategory;
   amount: number;
-  source: 'Voice' | 'Invoice OCR' | 'Manual';
+  source: 'Voice' | 'Invoice OCR' | 'Manual' | 'AASTRA';
   partyName?: string;
 }
 
@@ -139,109 +148,102 @@ export interface CommandGuideItem {
  */
 export const COMMAND_GUIDE: CommandGuideItem[] = [
   {
-    id: 'cmd-sale-natural',
+    id: 'cmd-sale-udharo',
     group: 'Sales',
-    phrase: 'Aastra Ram bought 3 packets of biscuits from us',
-    description: 'Logs a Sale for Ram, links Ram to your Customers list, and calculates total from stock price (or asks you to confirm amount).',
-    resultCategory: 'Sale',
+    phrase: 'Ramesh took 12 packs of Frooti on udharo',
+    description: 'Stages a credit (Udharo) sale for Ramesh, updates Frooti stock, and tracks his balance after 1-click approval.',
+    resultCategory: 'Udharo Sale',
   },
   {
-    id: 'cmd-sale-price',
+    id: 'cmd-sale-paid',
     group: 'Sales',
-    phrase: 'Aastra Priya bought 2 kg sugar for 120',
-    description: 'Logs a ₹120 Sale linked directly to customer Priya with quantity noted.',
-    resultCategory: 'Sale',
+    phrase: 'Pokhara Retail Mart bought 5 boxes of Dairy Milk paid cash',
+    description: 'Stages a paid cash sale and deducts stock immediately after confirmation.',
+    resultCategory: 'Paid Sale',
   },
   {
-    id: 'cmd-sale-quick',
+    id: 'cmd-udharo-pay',
     group: 'Sales',
-    phrase: 'Aastra log 2500 sale for tea counter',
-    description: 'Quickly records a counter Sale without naming a specific customer.',
-    resultCategory: 'Sale',
+    phrase: 'Sita Kirana Store paid 1000 rupees towards her udharo',
+    description: 'Records a customer Udharo payment and reduces their open balance in their Customer Space.',
+    resultCategory: 'Payment',
   },
   {
-    id: 'cmd-sales-return-natural',
-    group: 'Returns',
-    phrase: 'Aastra Ram returned 1 packet of biscuits',
-    description: 'Logs a Sales Return linked to Ram so your net sales stay accurate.',
-    resultCategory: 'Sales Return',
+    id: 'cmd-add-new-item',
+    group: 'Stock',
+    phrase: 'Add 10 packets of biscuits to inventory',
+    description: 'Creates a brand-new Inventory Item with 1-click confirmation.',
+    resultCategory: 'New Stock',
   },
   {
-    id: 'cmd-sales-return-amt',
-    group: 'Returns',
-    phrase: 'Aastra record 1200 sales return from Ravi',
-    description: 'Records a ₹1,200 customer refund under Sales Return.',
-    resultCategory: 'Sales Return',
-  },
-  {
-    id: 'cmd-purchase-return',
-    group: 'Returns',
-    phrase: 'Aastra returned 2 jars to Kaveri Wholesale for 800',
-    description: 'Logs an ₹800 Purchase Return linked to retailer Kaveri Wholesale.',
-    resultCategory: 'Purchase Return',
-  },
-  {
-    id: 'cmd-purchase-natural',
-    group: 'Purchases',
-    phrase: 'Aastra we bought 10 boxes of tea from Metro Traders for 4500',
-    description: 'Logs a ₹4,500 Purchase from retailer Metro Traders and adds them to your Parties list.',
-    resultCategory: 'Purchase',
-  },
-  {
-    id: 'cmd-purchase-quick',
-    group: 'Purchases',
-    phrase: 'Aastra purchase 3000 from Malabar Roasters',
-    description: 'Records a supplier restock bill under Purchases.',
-    resultCategory: 'Purchase',
-  },
-  {
-    id: 'cmd-expense-paid',
-    group: 'Expenses & Income',
-    phrase: 'Aastra paid 2400 for electricity bill',
-    description: 'Logs a ₹2,400 shop operating expense.',
-    resultCategory: 'Expense',
-  },
-  {
-    id: 'cmd-expense-repair',
-    group: 'Expenses & Income',
-    phrase: 'Aastra add 650 shop repair expense',
-    description: 'Records maintenance or utility spend under Expenses.',
-    resultCategory: 'Expense',
-  },
-  {
-    id: 'cmd-other-income',
-    group: 'Expenses & Income',
-    phrase: 'Aastra received 1500 other income rebate',
-    description: 'Records supplier rebates, commissions, or extra business income.',
-    resultCategory: 'Other Income',
-  },
-  {
-    id: 'cmd-fav-customer',
-    group: 'Favorites',
-    phrase: 'Aastra mark Ram as favorite',
-    description: 'Tags Ram with a star as a Favorite customer/retailer so repeat buyers stay on top.',
-    resultCategory: 'Favorite',
-  },
-  {
-    id: 'cmd-fav-retailer',
-    group: 'Favorites',
-    phrase: 'Aastra favorite Metro Traders retailer',
-    description: 'Adds or stars Metro Traders as a Favorite Retailer.',
-    resultCategory: 'Favorite',
+    id: 'cmd-restock-existing',
+    group: 'Stock',
+    phrase: 'Add 20 packs of Real Apple Juice 1L',
+    description: 'Restocks an existing item and automatically clears its low-stock alert once confirmed.',
+    resultCategory: 'Restock',
   },
   {
     id: 'cmd-stock-check',
     group: 'Stock',
-    phrase: 'Aastra check low stock',
-    description: 'Reads out every product currently at or below its reorder limit.',
-    resultCategory: 'Stock Alert',
+    phrase: 'How many packs of Frooti do we have?',
+    description: 'Reads live stock quantity and selling price in NPR directly from your inventory.',
+    resultCategory: 'Stock Check',
+  },
+  {
+    id: 'cmd-low-stock',
+    group: 'Stock',
+    phrase: 'What are my active low stock alerts?',
+    description: 'Lists every low-stock item, flagged bill discrepancy, and overdue Udharo alert.',
+    resultCategory: 'Alerts',
+  },
+  {
+    id: 'cmd-purchase-natural',
+    group: 'Purchases',
+    phrase: 'We bought 10 cartons of Wai Wai from CG Foods for 5200',
+    description: 'Stages a Rs. 5,200 supplier purchase and increments Wai Wai stock after confirmation.',
+    resultCategory: 'Purchase',
   },
   {
     id: 'cmd-price-check',
-    group: 'Stock',
-    phrase: 'Aastra check supplier prices',
-    description: 'Finds your lowest available supplier quote on record.',
-    resultCategory: 'Price Check',
+    group: 'Purchases',
+    phrase: 'Compare supplier prices for Wai Wai',
+    description: 'Compares local Nepal supplier quotes in NPR and recommends the lowest reorder cost.',
+    resultCategory: 'Supplier Quotes',
+  },
+  {
+    id: 'cmd-expense-paid',
+    group: 'Expenses & Income',
+    phrase: 'Paid 2400 for electricity bill',
+    description: 'Stages a Rs. 2,400 factory operating expense for 1-click confirmation.',
+    resultCategory: 'Expense',
+  },
+  {
+    id: 'cmd-loan-readiness',
+    group: 'Expenses & Income',
+    phrase: 'Check my loan readiness and eligible credit',
+    description: 'Shows your Bronze/Silver/Gold tier, Record Hygiene Score, and eligible credit in NPR.',
+    resultCategory: 'Loan Readiness',
+  },
+  {
+    id: 'cmd-pulse',
+    group: 'Expenses & Income',
+    phrase: 'What should I focus on today?',
+    description: 'Reads your live Business Pulse with the highest-priority restocks, Udharo, and bill fixes.',
+    resultCategory: 'Business Pulse',
+  },
+  {
+    id: 'cmd-udharo-check',
+    group: 'Favorites',
+    phrase: 'How much udharo does Sita Kirana Store owe?',
+    description: 'Checks a customer space for open Udharo balance and total purchase history.',
+    resultCategory: 'Customer Space',
+  },
+  {
+    id: 'cmd-whatsapp-reminder',
+    group: 'Favorites',
+    phrase: 'Send a WhatsApp reminder to Sita Kirana Store about her udharo',
+    description: 'Drafts a polite WhatsApp Udharo reminder ready for 1-click confirmation.',
+    resultCategory: 'WhatsApp Draft',
   },
 ];
 
@@ -278,11 +280,11 @@ export function isCashInflowCategory(category: LedgerCategory): boolean {
 }
 
 export function formatCurrency(amount: number): string {
-  return new Intl.NumberFormat('en-IN', {
-    style: 'currency',
-    currency: 'INR',
-    maximumFractionDigits: 0,
-  }).format(amount);
+  const safe = Number.isFinite(amount) ? amount : 0;
+  const formatted = new Intl.NumberFormat('en-IN', {
+    maximumFractionDigits: 2,
+  }).format(Math.abs(safe));
+  return safe < 0 ? `-Rs. ${formatted}` : `Rs. ${formatted}`;
 }
 
 export function getLowStockItems(inventory: InventoryItem[]): InventoryItem[] {
@@ -312,8 +314,8 @@ function extractExplicitPrice(rawText: string): number | null {
   const cleaned = rawText.replace(/,/g, '');
   // Prefer price attached to currency symbol or "for / rs / rupees / @"
   const explicitMatch =
-    cleaned.match(/(?:₹|rs\.?|inr|\$|for|worth|at|total)\s*(?:₹|rs\.?|inr|\$)?\s*(\d{1,9}(?:\.\d{1,2})?)/i) ||
-    cleaned.match(/(\d{1,9}(?:\.\d{1,2})?)\s*(?:rupees?|rs\.?|inr)/i);
+    cleaned.match(/(?:rs\.?|npr|\$|for|worth|at|total)\s*(?:rs\.?|npr|\$)?\s*(\d{1,9}(?:\.\d{1,2})?)/i) ||
+    cleaned.match(/(\d{1,9}(?:\.\d{1,2})?)\s*(?:rupees?|rs\.?|npr)/i);
   if (explicitMatch) {
     const val = Number.parseFloat(explicitMatch[1]);
     if (Number.isFinite(val) && val > 0) return Math.round(val * 100) / 100;
@@ -347,7 +349,7 @@ function findMatchingInventoryItem(itemText: string, inventory: InventoryItem[])
 function extractEntryDescription(rawText: string, fallback: string): string {
   const cleaned = rawText
     .replace(/(?:record|add|log|enter|new|save|please|hey|ok|okay|a{1,2}stra)\s+/gi, '')
-    .replace(/(?:₹|rs\.?|inr|\$)\s*[\d,]+(?:\.\d+)?/gi, '')
+    .replace(/(?:rs\.?|npr|\$)\s*[\d,]+(?:\.\d+)?/gi, '')
     .replace(/\b[\d,]+(?:\.\d+)?\b/g, '')
     .replace(
       /\b(sales?\s+return|purchase\s+return|other\s+income|sales?|purchases?|expenses?|rupees?|for|from|to|of)\b/gi,
@@ -434,7 +436,7 @@ export function matchVoiceIntent(
 
   // 3) Natural spoken Purchase from retailer ("we bought 10 boxes of tea from Metro Traders for 4500")
   const bizPurchaseMatch = cleaned.match(
-    /^(?:we|i)\s+(?:bought|purchased|ordered)\s+(?:(\d+)\s+([a-z]+)\s+(?:of\s+)?)?(.+?)\s+from\s+([a-z][a-z\s.'-]{1,40}?)(?:\s+(?:for|at|worth)\s+(?:₹|rs\.?\s*)?([\d,]+(?:\.\d+)?))?[.!?]?$/i
+    /^(?:we|i)\s+(?:bought|purchased|ordered)\s+(?:(\d+)\s+([a-z]+)\s+(?:of\s+)?)?(.+?)\s+from\s+([a-z][a-z\s.'-]{1,40}?)(?:\s+(?:for|at|worth)\s+(?:rs\.?\s*|npr\s*)?([\d,]+(?:\.\d+)?))?[.!?]?$/i
   );
   if (bizPurchaseMatch) {
     const qty = bizPurchaseMatch[1] ? Number.parseInt(bizPurchaseMatch[1], 10) : 0;
@@ -488,7 +490,7 @@ export function matchVoiceIntent(
 
   // 4) Natural spoken Purchase Return ("returned 2 jars to Kaveri Wholesale for 800")
   const purReturnMatch = cleaned.match(
-    /^(?:we\s+|i\s+)?returned\s+(?:(\d+)\s+([a-z]+)\s+(?:of\s+)?)?(.+?)\s+to\s+([a-z][a-z\s.'-]{1,40}?)(?:\s+(?:for|at|worth)\s+(?:₹|rs\.?\s*)?([\d,]+(?:\.\d+)?))?[.!?]?$/i
+    /^(?:we\s+|i\s+)?returned\s+(?:(\d+)\s+([a-z]+)\s+(?:of\s+)?)?(.+?)\s+to\s+([a-z][a-z\s.'-]{1,40}?)(?:\s+(?:for|at|worth)\s+(?:rs\.?\s*|npr\s*)?([\d,]+(?:\.\d+)?))?[.!?]?$/i
   );
   if (purReturnMatch) {
     const qty = purReturnMatch[1] ? Number.parseInt(purReturnMatch[1], 10) : 0;
@@ -543,7 +545,7 @@ export function matchVoiceIntent(
 
   // 5) Natural spoken Customer Sale ("Ram bought 3 packets of biscuits from us")
   const custSaleMatch = cleaned.match(
-    /^([a-z][a-z\s.'-]{1,35}?)\s+(?:bought|purchased|took|ordered)\s+(?:(\d+)\s+([a-z]+)\s+(?:of\s+)?)?(.+?)(?:\s+from\s+us)?(?:\s+(?:for|at|worth)\s+(?:₹|rs\.?\s*)?([\d,]+(?:\.\d+)?))?(?:\s+from\s+us)?[.!?]?$/i
+    /^([a-z][a-z\s.'-]{1,35}?)\s+(?:bought|purchased|took|ordered)\s+(?:(\d+)\s+([a-z]+)\s+(?:of\s+)?)?(.+?)(?:\s+from\s+us)?(?:\s+(?:for|at|worth)\s+(?:rs\.?\s*|npr\s*)?([\d,]+(?:\.\d+)?))?(?:\s+from\s+us)?[.!?]?$/i
   );
   if (custSaleMatch && !/^(we|i|record|add|log|enter|new)$/i.test(custSaleMatch[1].trim())) {
     const partyName = titleCaseName(custSaleMatch[1]);
@@ -603,7 +605,7 @@ export function matchVoiceIntent(
 
   // 6) Natural spoken Customer Sales Return ("Ram returned 1 packet of biscuits")
   const custReturnMatch = cleaned.match(
-    /^([a-z][a-z\s.'-]{1,35}?)\s+returned\s+(?:(\d+)\s+([a-z]+)\s+(?:of\s+)?)?(.+?)(?:\s+(?:for|at|worth)\s+(?:₹|rs\.?\s*)?([\d,]+(?:\.\d+)?))?[.!?]?$/i
+    /^([a-z][a-z\s.'-]{1,35}?)\s+returned\s+(?:(\d+)\s+([a-z]+)\s+(?:of\s+)?)?(.+?)(?:\s+(?:for|at|worth)\s+(?:rs\.?\s*|npr\s*)?([\d,]+(?:\.\d+)?))?[.!?]?$/i
   );
   if (custReturnMatch && !/^(we|i|record|add|log)$/i.test(custReturnMatch[1].trim())) {
     const partyName = titleCaseName(custReturnMatch[1]);
@@ -772,7 +774,7 @@ export function matchVoiceIntent(
     );
   }
 
-  // 12) General Sale ("Record a ₹14,500 counter sale")
+  // 12) General Sale ("Record a Rs. 14,500 counter sale")
   if (
     lower.includes('sale') ||
     lower.includes('sold') ||
@@ -853,7 +855,7 @@ export function matchVoiceIntent(
 
   if (lower.includes('price') || lower.includes('supplier') || lower.includes('vendor') || lower.includes('cheapest')) {
     const reply =
-      'Kaveri Wholesale offers the lowest Brass Filter Set quote at ₹390/unit (2-day delivery).';
+      'Kaveri Wholesale offers the lowest Brass Filter Set quote at Rs. 390/unit (2-day delivery).';
     return {
       intent: 'compare_prices',
       userPrompt: prompt,
@@ -868,7 +870,7 @@ export function matchVoiceIntent(
 
   if (lower.includes('invoice') || lower.includes('scan') || lower.includes('bill') || lower.includes('receipt')) {
     const reply =
-      'Printed invoice #INV-2048 has 1 math mismatch (₹640 overcharge) and 1 duplicate item. Approve to save the corrected total of ₹18,240.';
+      'Printed invoice #INV-2048 has 1 math mismatch (Rs. 640 overcharge) and 1 duplicate item. Approve to save the corrected total of Rs. 18,240.';
     return {
       intent: 'scan_invoice',
       userPrompt: prompt,
@@ -880,7 +882,7 @@ export function matchVoiceIntent(
         id: actionIdSeed,
         intent: 'scan_invoice',
         title: 'Save Checked Invoice (#INV-2048)',
-        summary: 'Removes duplicate line and corrects ₹640 math error before recording Purchase.',
+        summary: 'Removes duplicate line and corrects Rs. 640 math error before recording Purchase.',
         sqlPreview: "INSERT INTO ledger (category, amount, source) VALUES ('Purchase', 18240, 'Invoice OCR');",
         requiresPermission: true,
         payload: {
@@ -1113,42 +1115,31 @@ export function analyzeInvoiceIssues(lines: InvoiceLineItem[]): {
 }
 
 export function computeAccountingTotals(ledger: LedgerEntry[]): AccountingTotals {
-  let grossSales = 0;
-  let salesReturns = 0;
-  let grossPurchases = 0;
-  let purchaseReturns = 0;
-  let expenses = 0;
-  let otherIncome = 0;
-
+  // Accumulate integer paisa. A later Udharo payment adds cash only.
+  const sums = new Map<LedgerCategory, number>();
+  let cashIn = 0;
+  let cashOut = 0;
   for (const entry of ledger) {
-    switch (entry.category) {
-      case 'Sale':
-        grossSales += entry.amount;
-        break;
-      case 'Sales Return':
-        salesReturns += entry.amount;
-        break;
-      case 'Purchase':
-        grossPurchases += entry.amount;
-        break;
-      case 'Purchase Return':
-        purchaseReturns += entry.amount;
-        break;
-      case 'Expense':
-        expenses += entry.amount;
-        break;
-      case 'Other Income':
-        otherIncome += entry.amount;
-        break;
+    const cash = Math.round((entry.paidAmount ?? entry.amount) * 100);
+    if (isCashInflowCategory(entry.category)) cashIn += cash;
+    else cashOut += cash;
+    if (!entry.isPayment) {
+      sums.set(entry.category, (sums.get(entry.category) ?? 0) + Math.round(entry.amount * 100));
     }
   }
-
-  const netSales = grossSales - salesReturns;
-  const netPurchases = grossPurchases - purchaseReturns;
-  const totalInflow = grossSales + purchaseReturns + otherIncome;
-  const totalOutflow = salesReturns + grossPurchases + expenses;
-  const grossProfit = netSales - netPurchases;
-  const netCashFlow = totalInflow - totalOutflow;
+  const sum = (category: LedgerCategory) => sums.get(category) ?? 0;
+  const grossSales = sum('Sale') / 100;
+  const salesReturns = sum('Sales Return') / 100;
+  const grossPurchases = sum('Purchase') / 100;
+  const purchaseReturns = sum('Purchase Return') / 100;
+  const expenses = sum('Expense') / 100;
+  const otherIncome = sum('Other Income') / 100;
+  const netSales = (sum('Sale') - sum('Sales Return')) / 100;
+  const netPurchases = (sum('Purchase') - sum('Purchase Return')) / 100;
+  const totalInflow = cashIn / 100;
+  const totalOutflow = cashOut / 100;
+  const grossProfit = (sum('Sale') - sum('Sales Return') - sum('Purchase') + sum('Purchase Return')) / 100;
+  const netCashFlow = (cashIn - cashOut) / 100;
 
   return {
     grossSales,

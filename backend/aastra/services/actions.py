@@ -9,10 +9,9 @@ from pathlib import Path
 from typing import Any, cast
 
 from fastapi import HTTPException
-from pydantic import ValidationError
 
 from aastra.db import db_session
-from aastra.formatting import format_npr_spoken, format_qty, sanitize_tts
+from aastra.formatting import business_date, format_npr_spoken, format_qty, line_total, sanitize_tts
 from aastra.schemas import (
     ActionResolutionResponse,
     DashboardStateSnapshot,
@@ -22,8 +21,6 @@ from aastra.schemas import (
     PendingActionResponse,
     PendingActionStatus,
     PendingActionType,
-    StockSheetNewItemPreview,
-    StockSheetUpdatePreview,
 )
 from aastra.services.alerts import get_active_alerts, sync_operational_alerts
 from aastra.services.customers import get_customers_space
@@ -137,6 +134,11 @@ def _execute_log_sale(
     unit = str(inv_row["unit"])
     unit_price = float(payload.get("unit_price", inv_row["selling_price"]))
 
+    if payload.get("unit", unit) != unit or payload.get("item_name", item_name) != item_name:
+        raise HTTPException(status_code=409, detail="Item changed. Check Stock and repeat the sale.")
+    if unit_price <= 0 or unit_price != inv_row["selling_price"]:
+        raise HTTPException(status_code=409, detail="Selling price changed or missing. Review Stock and repeat the sale.")
+
     # Negative-stock guard: block confirming if stock dropped since staging.
     if current_qty < quantity:
         raise HTTPException(
@@ -148,7 +150,7 @@ def _execute_log_sale(
         )
 
     new_qty = round(current_qty - quantity, 2)
-    total_amount = round(quantity * unit_price, 2)
+    total_amount = line_total(quantity, unit_price)
 
     if payment_status == "paid":
         paid_amount = total_amount
@@ -188,6 +190,9 @@ def _execute_log_sale(
     items_json = json.dumps(
         [
             {
+                "stock_delta": -quantity,
+                "inventory_id": item_id,
+                "unit": unit,
                 "name": item_name,
                 "quantity": quantity,
                 "unit_price": unit_price,
@@ -216,7 +221,7 @@ def _execute_log_sale(
             items_json,
             total_amount,
             total_amount,
-            now_iso[:10],
+            business_date(),
             now_iso,
         ),
     )
@@ -327,7 +332,7 @@ def _execute_record_payment(
             amount,
             amount,
             amount,
-            now_iso[:10],
+            business_date(),
             now_iso,
         ),
     )
@@ -363,6 +368,63 @@ def _execute_record_payment(
 def _execute_update_stock(
     conn: sqlite3.Connection, payload: dict[str, Any], now_iso: str
 ) -> str:
+    if payload.get("create_new"):
+        sku = str(payload.get("sku") or "").strip()
+        name = " ".join(str(payload.get("name") or "").split())
+        category = str(payload.get("category") or "General").strip() or "General"
+        unit = str(payload.get("unit") or "units").strip() or "units"
+        qty = round(float(payload.get("quantity", 0.0)), 2)
+        unit_cost = round(float(payload.get("unit_cost", 0.0)), 2)
+        selling_price = round(float(payload.get("selling_price", 0.0)), 2)
+        reorder_threshold = round(float(payload.get("reorder_threshold", 5.0)), 2)
+        supplier_name = str(payload.get("supplier_name") or "Local Supplier").strip() or "Local Supplier"
+        supplier_contact = str(payload.get("supplier_contact") or "").strip()
+
+        if not sku or not name:
+            raise HTTPException(
+                status_code=409,
+                detail="New inventory item is missing a valid SKU or name.",
+            )
+        _validate_non_negative_inventory_fields(
+            label=name,
+            quantity=qty,
+            unit_cost=unit_cost,
+            selling_price=selling_price,
+            reorder_threshold=reorder_threshold,
+        )
+        if conn.execute(
+            "SELECT 1 FROM inventory WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) OR LOWER(sku) = LOWER(?)",
+            (name, sku),
+        ).fetchone():
+            raise HTTPException(
+                status_code=409,
+                detail=f"Inventory item '{name}' or SKU '{sku}' already exists.",
+            )
+        conn.execute(
+            """
+            INSERT INTO inventory (
+                sku, name, category, quantity, unit, reorder_threshold,
+                unit_cost, selling_price, supplier_name, supplier_contact, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sku,
+                name,
+                category,
+                qty,
+                unit,
+                reorder_threshold,
+                unit_cost,
+                selling_price,
+                supplier_name,
+                supplier_contact,
+                now_iso,
+            ),
+        )
+        return (
+            f"Confirmed. Added new inventory item {name} with {format_qty(qty)} {unit} to stock."
+        )
+
     item_id = int(payload["inventory_id"])
     inv_row = conn.execute("SELECT * FROM inventory WHERE id = ?", (item_id,)).fetchone()
     if inv_row is None:
@@ -411,169 +473,6 @@ def _validate_non_negative_inventory_fields(
         )
 
 
-def _execute_bulk_update_stock(
-    conn: sqlite3.Connection, payload: dict[str, Any], now_iso: str
-) -> str:
-    raw_updates = payload.get("updates")
-    raw_new_items = payload.get("new_items")
-    updates_list = raw_updates if isinstance(raw_updates, list) else []
-    new_items_list = raw_new_items if isinstance(raw_new_items, list) else []
-
-    if not updates_list and not new_items_list:
-        raise HTTPException(
-            status_code=409,
-            detail="Bulk stock update contains no valid inventory changes to apply.",
-        )
-
-    try:
-        parsed_updates = [StockSheetUpdatePreview.model_validate(item) for item in updates_list]
-        parsed_new_items = [
-            StockSheetNewItemPreview.model_validate(item) for item in new_items_list
-        ]
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail="Bulk stock update payload is malformed.",
-        ) from exc
-
-    updated_count = 0
-    for upd in parsed_updates:
-        inv_row = conn.execute(
-            "SELECT id, name FROM inventory WHERE id = ?",
-            (upd.inventory_id,),
-        ).fetchone()
-        if inv_row is None:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Inventory item '{upd.name}' no longer exists.",
-            )
-
-        qty_after = round(upd.quantity_after, 2)
-        unit_cost = round(upd.unit_cost_after, 2)
-        selling_price = round(upd.selling_price_after, 2)
-        reorder_threshold = round(upd.reorder_threshold, 2)
-        _validate_non_negative_inventory_fields(
-            label=str(inv_row["name"]),
-            quantity=qty_after,
-            unit_cost=unit_cost,
-            selling_price=selling_price,
-            reorder_threshold=reorder_threshold,
-        )
-
-        conn.execute(
-            """
-            UPDATE inventory
-            SET category = ?,
-                quantity = ?,
-                unit = ?,
-                reorder_threshold = ?,
-                unit_cost = ?,
-                selling_price = ?,
-                supplier_name = ?,
-                supplier_contact = ?,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                upd.category,
-                qty_after,
-                upd.unit,
-                reorder_threshold,
-                unit_cost,
-                selling_price,
-                upd.supplier_name,
-                upd.supplier_contact,
-                now_iso,
-                upd.inventory_id,
-            ),
-        )
-        updated_count += 1
-
-    created_count = 0
-    for new_item in parsed_new_items:
-        sku = new_item.sku.strip()
-        name = new_item.name.strip()
-        qty = round(new_item.quantity, 2)
-        unit_cost = round(new_item.unit_cost, 2)
-        selling_price = round(new_item.selling_price, 2)
-        reorder_threshold = round(new_item.reorder_threshold, 2)
-        if not sku or not name:
-            raise HTTPException(
-                status_code=409,
-                detail="New inventory item is missing a valid SKU or name.",
-            )
-        _validate_non_negative_inventory_fields(
-            label=name,
-            quantity=qty,
-            unit_cost=unit_cost,
-            selling_price=selling_price,
-            reorder_threshold=reorder_threshold,
-        )
-
-        existing_sku = conn.execute(
-            "SELECT id FROM inventory WHERE LOWER(sku) = LOWER(?)",
-            (sku,),
-        ).fetchone()
-        if existing_sku is not None:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"SKU '{sku}' for new item '{name}' already exists in inventory. "
-                    "Please re-upload the stock sheet."
-                ),
-            )
-
-        existing_name = conn.execute(
-            "SELECT id FROM inventory WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))",
-            (name,),
-        ).fetchone()
-        if existing_name is not None:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"Inventory item '{name}' was already added since this sheet was staged. "
-                    "Please re-upload the stock sheet."
-                ),
-            )
-
-        conn.execute(
-            """
-            INSERT INTO inventory (
-                sku, name, category, quantity, unit, reorder_threshold,
-                unit_cost, selling_price, supplier_name, supplier_contact, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                sku,
-                name,
-                new_item.category,
-                qty,
-                new_item.unit,
-                reorder_threshold,
-                unit_cost,
-                selling_price,
-                new_item.supplier_name,
-                new_item.supplier_contact,
-                now_iso,
-            ),
-        )
-        created_count += 1
-
-    parts: list[str] = ["Confirmed. Bulk stock import applied:"]
-    summary_bits: list[str] = []
-    if updated_count:
-        summary_bits.append(
-            f"updated {updated_count} existing inventory item{'s' if updated_count != 1 else ''}"
-        )
-    if created_count:
-        summary_bits.append(
-            f"added {created_count} new inventory item{'s' if created_count != 1 else ''}"
-        )
-    parts.append(" and ".join(summary_bits) + ".")
-    parts.append("Low stock alerts have been refreshed.")
-    return " ".join(parts)
-
-
 def _execute_send_message(conn: sqlite3.Connection, payload: dict[str, Any]) -> str:
     channel = cast(MessageChannel, str(payload["channel"]))
     recipient_name = str(payload["recipient_name"])
@@ -618,7 +517,7 @@ def _execute_record_bill(
     raw_bill_number = payload.get("bill_number")
     bill_number = str(raw_bill_number).strip() if raw_bill_number else None
     raw_bill_date = payload.get("bill_date")
-    bill_date = str(raw_bill_date).strip() if raw_bill_date else now_iso[:10]
+    bill_date = str(raw_bill_date).strip() if raw_bill_date else business_date()
 
     items = payload.get("items")
     items_list = items if isinstance(items, list) else []
@@ -627,8 +526,18 @@ def _execute_record_bill(
     subtotal = round(float(payload.get("subtotal", 0.0)), 2)
     tax = round(float(payload.get("tax", 0.0)), 2)
     total_amount = round(float(payload.get("total_amount", 0.0)), 2)
-    if total_amount < 0:
-        raise HTTPException(status_code=409, detail="Bill total cannot be negative.")
+    if "is_duplicate" in payload:
+        from aastra.services.bills import _detect_duplicate_bill
+        duplicate, _ = _detect_duplicate_bill(
+            conn, vendor_name=vendor_name, bill_number=bill_number, bill_date=bill_date,
+            computed_total=total_amount, printed_total=payload.get("printed_total"),
+        )
+        if payload["is_duplicate"] or (duplicate and duplicate["id"] != payload.get("resolves_flagged_transaction_id")):
+            raise HTTPException(status_code=409, detail="Bill already recorded. Cancel this duplicate.")
+        if not items_list or any(i["quantity"] <= 0 or i["unit_price"] < 0 for i in items_list):
+            raise HTTPException(status_code=409, detail="Invalid bill lines. Please scan again.")
+    if total_amount <= 0:
+        raise HTTPException(status_code=409, detail="Bill total must be positive.")
 
     bill_image_path = (
         str(payload["bill_image_path"]) if payload.get("bill_image_path") else None
@@ -682,6 +591,9 @@ def _execute_record_bill(
         updated_flagged = True
 
     if not updated_flagged:
+        tx_type = str(payload.get("transaction_type") or "purchase")
+        if tx_type not in ("purchase", "expense"):
+            tx_type = "purchase"
         conn.execute(
             """
             INSERT INTO transactions (
@@ -690,10 +602,11 @@ def _execute_record_bill(
                 total_amount, bill_number, bill_date, bill_image_path,
                 audit_status, audit_notes, created_at
             ) VALUES (
-                'purchase', ?, NULL, 'paid', ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, NULL, 'paid', ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             """,
             (
+                tx_type,
                 vendor_name,
                 total_amount,
                 items_json,
@@ -725,7 +638,7 @@ def _execute_record_bill(
                 (inv_id,),
             ).fetchone()
             if inv_row is None:
-                continue
+                raise HTTPException(status_code=409, detail="A matched item was removed. Please scan again.")
             new_qty = round(float(inv_row["quantity"]) + delta, 2)
             conn.execute(
                 "UPDATE inventory SET quantity = ?, updated_at = ? WHERE id = ?",
@@ -760,6 +673,7 @@ def confirm_pending_action(db_path: Path, action_id: int) -> ActionResolutionRes
     """Execute a staged Pending Action atomically in 1 click and return fresh state."""
     now_iso = _utc_now_iso()
     with db_session(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT * FROM pending_actions WHERE id = ?",
             (action_id,),
@@ -782,14 +696,17 @@ def confirm_pending_action(db_path: Path, action_id: int) -> ActionResolutionRes
         if not isinstance(payload, dict):
             raise HTTPException(status_code=409, detail="Pending action payload is invalid.")
 
+        if action_type == "update_stock" and "new_quantity" in payload:
+            preview = json.loads(row["diff_preview_json"])
+            existing = conn.execute("SELECT quantity FROM inventory WHERE id=?", (payload["inventory_id"],)).fetchone()
+            if existing and preview.get("quantity_before") != existing["quantity"]:
+                raise HTTPException(status_code=409, detail="Stock changed. Review it and repeat the request.")
         if action_type == "log_sale":
             spoken = _execute_log_sale(conn, payload, now_iso)
         elif action_type == "record_payment":
             spoken = _execute_record_payment(conn, payload, now_iso)
         elif action_type == "update_stock":
             spoken = _execute_update_stock(conn, payload, now_iso)
-        elif action_type == "bulk_update_stock":
-            spoken = _execute_bulk_update_stock(conn, payload, now_iso)
         elif action_type == "send_message":
             spoken = _execute_send_message(conn, payload)
         elif action_type == "record_bill":
@@ -836,6 +753,7 @@ def cancel_pending_action(db_path: Path, action_id: int) -> ActionResolutionResp
     """Cancel a Pending Action cleanly with zero changes to business tables."""
     now_iso = _utc_now_iso()
     with db_session(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT * FROM pending_actions WHERE id = ?",
             (action_id,),

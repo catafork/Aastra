@@ -50,7 +50,7 @@ class DemoResetResponse(SpokenResponse):
     status: Literal["ok"]
     message: str
     seeded_counts: SeededCounts
-    starting_tier: Literal["Silver"] = "Silver"
+    starting_tier: Literal["Bronze", "Silver", "Gold"] = "Gold"
 
 
 class InventoryItemResponse(BaseModel):
@@ -95,6 +95,109 @@ class InventorySpaceResponse(SpokenResponse):
 
     summary: InventorySummary
     categories: list[InventoryCategoryGroup]
+
+
+class InventoryCreateRequest(BaseModel):
+    """Manual creation payload for a new Inventory Item."""
+
+    name: str = Field(..., min_length=1, max_length=120)
+    sku: str = ""
+    category: str = "General"
+    quantity: float = Field(default=0.0, ge=0.0)
+    unit: str = "units"
+    reorder_threshold: float = Field(default=5.0, ge=0.0)
+    unit_cost: float | None = Field(default=None, ge=0.0)
+    selling_price: float = Field(default=0.0, ge=0.0)
+    supplier_name: str = "Local Supplier"
+    supplier_contact: str = ""
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if len(cleaned) < 2:
+            raise ValueError("Item name must be at least 2 characters.")
+        return cleaned
+
+
+class InventoryUpdateRequest(BaseModel):
+    """Manual update payload for an existing Inventory Item."""
+
+    name: str | None = None
+    sku: str | None = None
+    category: str | None = None
+    expected_quantity: float | None = None
+    quantity: float | None = Field(default=None, ge=0.0)
+    unit: str | None = None
+    reorder_threshold: float | None = Field(default=None, ge=0.0)
+    unit_cost: float | None = Field(default=None, ge=0.0)
+    selling_price: float | None = Field(default=None, ge=0.0)
+    supplier_name: str | None = None
+    supplier_contact: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_optional_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(value.split())
+        if len(cleaned) < 2:
+            raise ValueError("Item name must be at least 2 characters.")
+        return cleaned
+
+    @field_validator("sku")
+    @classmethod
+    def _validate_optional_sku(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().upper().replace(" ", "-")
+        if len(cleaned) < 2 or len(cleaned) > 32:
+            raise ValueError("SKU must be 2 to 32 characters.")
+        return cleaned
+
+    @field_validator("unit", "category")
+    @classmethod
+    def _validate_non_blank_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field cannot be blank.")
+        return cleaned
+
+
+class CustomerCreateRequest(BaseModel):
+    """Manual creation or upsert payload for a Customer Space."""
+
+    name: str = Field(..., min_length=2, max_length=120)
+    phone: str = ""
+    address: str = ""
+    notes: str = ""
+
+
+class CustomerUpdateRequest(BaseModel):
+    """Manual update payload for a Customer Space."""
+
+    name: str | None = None
+    phone: str | None = None
+    address: str | None = None
+    notes: str | None = None
+
+
+class TransactionCreateRequest(BaseModel):
+    """Manual Finance / Ledger entry creation payload."""
+
+    inventory_id: int | None = None
+    quantity: float = Field(default=1, gt=0)
+    type: TransactionType
+    vendor_or_customer: str = "Walk-in Customer"
+    description: str = Field(..., min_length=2, max_length=200)
+    amount: float = Field(..., gt=0.0)
+    payment_status: PaymentStatus = "paid"
+    paid_amount: float | None = Field(default=None, ge=0.0)
+    bill_date: str | None = None
+    category_label: str | None = None
+    source: str = "Manual"
 
 
 class AlertResponse(BaseModel):
@@ -144,6 +247,7 @@ class LineItem(BaseModel):
     """Itemized Inventory Item line recorded on a sale, purchase, or ledger entry."""
 
     name: str
+    unit: str = ""
     quantity: float
     unit_price: float
     total: float
@@ -161,6 +265,8 @@ class CustomerSummaryResponse(BaseModel):
     total_paid: float
     has_udharo: bool
     notes: str
+    party_type: Literal["customer", "retailer"] = "customer"
+    is_favorite: bool = False
     created_at: str
     updated_at: str
 
@@ -250,7 +356,6 @@ class UnifiedSearchResponse(SpokenResponse):
 
 PendingActionType = Literal[
     "update_stock",
-    "bulk_update_stock",
     "log_sale",
     "record_payment",
     "send_message",
@@ -482,94 +587,6 @@ class BillUploadResponse(SpokenResponse):
     audit: BillAuditReport
     smart_split: SmartSplitPreview
     pending_action: PendingActionResponse
-
-
-StockSheetFileType = Literal["csv", "xlsx"]
-StockSheetIssueType = Literal[
-    "missing_name",
-    "missing_quantity",
-    "invalid_quantity",
-    "negative_quantity",
-    "invalid_price",
-    "negative_price",
-    "invalid_threshold",
-    "sku_name_mismatch",
-    "duplicate_row",
-]
-
-
-class StockSheetFlaggedRow(BaseModel):
-    """Single broken or duplicate row excluded from the staged bulk stock update."""
-
-    row_number: int
-    raw_name: str | None = None
-    raw_sku: str | None = None
-    issue_types: list[StockSheetIssueType]
-    reasons: list[str]
-    raw_row: dict[str, str]
-
-
-class StockSheetUpdatePreview(BaseModel):
-    """Preview of an existing Inventory Item update from a cleaned Stock Sheet."""
-
-    row_number: int
-    action: Literal["UPDATE"] = "UPDATE"
-    inventory_id: int
-    sku: str
-    name: str
-    category: str
-    unit: str
-    quantity_before: float
-    quantity_after: float
-    quantity_delta: float
-    reorder_threshold: float
-    unit_cost_before: float
-    unit_cost_after: float
-    selling_price_before: float
-    selling_price_after: float
-    supplier_name: str
-    supplier_contact: str
-
-
-class StockSheetNewItemPreview(BaseModel):
-    """Preview of a brand-new Inventory Item to be created from a cleaned Stock Sheet."""
-
-    row_number: int
-    action: Literal["NEW_ITEM"] = "NEW_ITEM"
-    sku: str
-    name: str
-    category: str
-    quantity: float
-    unit: str
-    reorder_threshold: float
-    unit_cost: float
-    selling_price: float
-    supplier_name: str
-    supplier_contact: str
-
-
-class StockSheetSummary(BaseModel):
-    """Row-level counts from cleaning and auditing an uploaded Stock Sheet."""
-
-    total_data_rows: int
-    blank_rows_skipped: int
-    valid_rows: int
-    update_count: int
-    new_item_count: int
-    flagged_count: int
-
-
-class StockSheetUploadResponse(SpokenResponse):
-    """Cleaned Stock Sheet audit report, UPDATE/NEW_ITEM previews, and staged Pending Action."""
-
-    filename: str
-    file_type: StockSheetFileType
-    detected_headers: dict[str, str]
-    summary: StockSheetSummary
-    updates: list[StockSheetUpdatePreview]
-    new_items: list[StockSheetNewItemPreview]
-    flagged_rows: list[StockSheetFlaggedRow]
-    pending_action: PendingActionResponse | None = None
 
 
 SuggestionPriority = Literal["high", "medium", "low"]

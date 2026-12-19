@@ -51,9 +51,9 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
     credentials: 'include',
   });
 
-  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  const data = (await res.json().catch(() => ({}))) as { error?: string; detail?: string } & T;
   if (!res.ok) {
-    throw new Error(data.error || 'Request failed. Please try again.');
+    throw new Error(data.detail || data.error || 'Request failed. Please try again.');
   }
   return data;
 }
@@ -118,17 +118,183 @@ export async function apiUpdateProfile(updates: {
   return data.profile;
 }
 
+export interface AastraPendingAction {
+  id: number;
+  action_type: string;
+  summary_text: string;
+  diff_preview: Record<string, unknown>;
+  status: 'pending' | 'confirmed' | 'cancelled';
+  created_at: string;
+}
+
+export interface AastraChatResponse {
+  reply: string;
+  session_id: string;
+  pending_action: AastraPendingAction | null;
+  customer_reminder: {
+    customer_name: string;
+    udharo_balance: number;
+    reminder_text: string;
+  } | null;
+  hud_state: string;
+  tts_text: string;
+}
+
+export interface AastraLoanReadiness {
+  tier: 'Bronze' | 'Silver' | 'Gold';
+  record_hygiene_score: number;
+  eligible_credit_npr: number;
+  net_profit: number;
+  total_revenue: number;
+  total_expenses: number;
+  inventory_asset_value: number;
+  total_udharo_receivable: number;
+  unresolved_discrepancy_alerts: number;
+  improvement_actions: Array<{
+    id: string;
+    title: string;
+    description: string;
+    estimated_credit_unlock_npr: number;
+  }>;
+  tts_text: string;
+}
+
+export interface AastraLiveState {
+  connected: boolean;
+  demo: boolean;
+  health?: {
+    status: string;
+    database: string;
+    llm_provider: string;
+    llm_model: string;
+  };
+  alerts?: {
+    summary: { total_active: number; critical_count: number; warning_count: number };
+    alerts: Array<{ id: number; severity: string; alert_type: string; message: string }>;
+  };
+  suggestions?: {
+    summary: { total_suggestions: number; high_priority_count: number };
+    suggestions: Array<{ id: string; title: string; description: string; suggested_prompt: string }>;
+  };
+  loanReadiness?: AastraLoanReadiness;
+  customersSummary?: {
+    total_customers: number;
+    customers_with_udharo: number;
+    total_udharo_receivable_npr: number;
+  };
+}
+
 // ---- Workspace Snapshot ----
 export async function apiFetchWorkspace(): Promise<{
   inventory: InventoryItem[];
   ledger: LedgerEntry[];
   parties: PartyContact[];
+  aastra?: AastraLiveState;
 }> {
   return apiRequest<{
     inventory: InventoryItem[];
     ledger: LedgerEntry[];
     parties: PartyContact[];
+    aastra?: AastraLiveState;
   }>('/api/workspace');
+}
+
+// ---- Live AASTRA Python Backend Bridge (`/api/aastra/*`) ----
+export async function apiAastraChat(
+  message: string,
+  sessionId = 'web-workspace'
+): Promise<AastraChatResponse> {
+  return apiRequest<AastraChatResponse>('/api/aastra/api/chat', {
+    method: 'POST',
+    body: JSON.stringify({ message, session_id: sessionId }),
+  });
+}
+
+export async function apiAastraConfirmAction(actionId: number): Promise<{
+  status: string;
+  hud_state: string;
+  tts_text: string;
+}> {
+  return apiRequest<{ status: string; hud_state: string; tts_text: string }>(
+    `/api/aastra/api/actions/${actionId}/confirm`,
+    { method: 'POST' }
+  );
+}
+
+export async function apiAastraCancelAction(actionId: number): Promise<{
+  status: string;
+  hud_state: string;
+  tts_text: string;
+}> {
+  return apiRequest<{ status: string; hud_state: string; tts_text: string }>(
+    `/api/aastra/api/actions/${actionId}/cancel`,
+    { method: 'POST' }
+  );
+}
+
+export interface AastraBillUploadResponse {
+  filename: string;
+  extracted: {
+    vendor_name: string | null;
+    bill_number: string | null;
+    bill_date: string | null;
+    line_items: Array<{
+      name: string;
+      quantity: number;
+      unit_price: number;
+      printed_line_total: number | null;
+    }>;
+  };
+  audit: {
+    has_errors: boolean;
+    computed_subtotal: number;
+    tax: number;
+    computed_total: number;
+    printed_total: number | null;
+    total_difference: number;
+    is_duplicate: boolean;
+    issues: Array<{ issue_type: string; severity: string; message: string }>;
+  };
+  smart_split: {
+    matched_items: Array<{
+      inventory_name: string;
+      quantity_to_add: number;
+      unit: string;
+      quantity_before: number;
+      quantity_after: number;
+    }>;
+    unmatched_items: Array<{
+      name: string;
+      quantity: number;
+      computed_total: number;
+      reason: string;
+    }>;
+  };
+  pending_action: AastraPendingAction;
+  hud_state: string;
+  tts_text: string;
+}
+
+export async function apiAastraUploadBill(file: File): Promise<AastraBillUploadResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await fetch('/api/aastra/api/bills/upload', {
+    method: 'POST',
+    headers: { 'X-Requested-With': 'aastra', ...(inMemoryToken ? { Authorization: `Bearer ${inMemoryToken}` } : {}) },
+    body: form,
+    credentials: 'include',
+  });
+  const data = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
+  if (!res.ok) {
+    throw new Error(data.detail || data.error || 'Could not scan paper bill.');
+  }
+  return data as unknown as AastraBillUploadResponse;
+}
+
+export async function apiAastraDemoReset(): Promise<{ status: string; tts_text: string }> {
+  return apiRequest<{ status: string; tts_text: string }>('/api/aastra/api/demo/reset', {
+    method: 'POST',
+  });
 }
 
 // ---- Ledger ----
@@ -140,6 +306,10 @@ export async function apiAddLedgerEntry(entry: {
   date: string;
   partyName?: string;
   partyRole?: PartyRole;
+  inventoryId?: string;
+  quantity?: number;
+  paymentStatus?: string;
+  paidAmount?: number;
 }): Promise<{ entry: LedgerEntry; party: PartyContact | null }> {
   return apiRequest<{ entry: LedgerEntry; party: PartyContact | null }>('/api/ledger', {
     method: 'POST',
@@ -197,24 +367,44 @@ export async function apiAddInventoryItem(item: Omit<InventoryItem, 'id'>): Prom
   return data.item;
 }
 
-export async function apiUpdateInventoryStock(id: string, stock: number): Promise<InventoryItem> {
+export interface InventoryItemPatch {
+  name?: string;
+  sku?: string;
+  category?: string;
+  unit?: string;
+  unitCost?: number;
+  unitPrice?: number;
+  stock?: number;
+  expectedStock?: number;
+  reorderAt?: number;
+  supplier?: string;
+}
+
+export async function apiUpdateInventoryItem(
+  id: string,
+  updates: InventoryItemPatch
+): Promise<InventoryItem> {
   const data = await apiRequest<{ item: InventoryItem }>(
     `/api/inventory/${encodeURIComponent(id)}`,
     {
       method: 'PATCH',
-      body: JSON.stringify({ stock }),
+      body: JSON.stringify(updates),
     }
   );
   return data.item;
+}
+
+export async function apiUpdateInventoryStock(
+  id: string,
+  stock: number,
+  expectedStock: number,
+  unitPrice?: number
+): Promise<InventoryItem> {
+  return apiUpdateInventoryItem(id, { stock, expectedStock, unitPrice });
 }
 
 export async function apiDeleteInventoryItem(id: string): Promise<void> {
   await apiRequest<{ ok: boolean }>(`/api/inventory/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
-}
-
-// ---- Starter Records ----
-export async function apiLoadStarterRecords(): Promise<void> {
-  await apiRequest<{ ok: boolean }>('/api/starter', { method: 'POST' });
 }

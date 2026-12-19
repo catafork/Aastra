@@ -75,7 +75,8 @@ def search_all_spaces(db_path: Path, query: str) -> UnifiedSearchResponse:
             """
             SELECT
                 id, name, phone, address, udharo_balance,
-                total_purchases, total_paid, notes, created_at, updated_at
+                total_purchases, total_paid, notes, party_type, is_favorite,
+                created_at, updated_at
             FROM customers
             WHERE
                 name LIKE ? ESCAPE '\\'

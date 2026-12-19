@@ -370,11 +370,96 @@ def _run_deterministic_audit(
     return report, vendor_name, bill_number, bill_date
 
 
+_GENERIC_ITEM_TOKENS: frozenset[str] = frozenset(
+    {
+        "pack",
+        "packs",
+        "packet",
+        "packets",
+        "box",
+        "boxes",
+        "carton",
+        "cartons",
+        "case",
+        "cases",
+        "piece",
+        "pieces",
+        "pcs",
+        "unit",
+        "units",
+        "sack",
+        "sacks",
+        "bag",
+        "bags",
+        "bottle",
+        "bottles",
+        "delivery",
+        "deposit",
+        "crate",
+        "plastic",
+        "charge",
+        "charges",
+        "fee",
+        "tax",
+        "vat",
+        "misc",
+        "other",
+        "item",
+    }
+)
+
+
+def _significant_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", text.lower())
+        if len(tok) >= 3 and tok not in _GENERIC_ITEM_TOKENS
+    }
+
+
+def _match_bill_line_to_inventory(
+    line_name: str,
+    inv_rows: list[sqlite3.Row],
+    by_name: dict[str, sqlite3.Row],
+    by_sku: dict[str, sqlite3.Row],
+) -> sqlite3.Row | None:
+    key = _normalize_key(line_name)
+    exact = by_name.get(key) or by_sku.get(key)
+    if exact is not None:
+        return exact
+
+    line_tokens = _significant_tokens(line_name)
+    if not line_tokens:
+        return None
+
+    best_row: sqlite3.Row | None = None
+    best_overlap = 0
+    tie = False
+    for row in inv_rows:
+        inv_tokens = _significant_tokens(str(row["name"]))
+        overlap = len(line_tokens & inv_tokens)
+        if overlap == 0:
+            continue
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_row = row
+            tie = False
+        elif overlap == best_overlap:
+            tie = True
+
+    if best_row is not None and not tie:
+        inv_tokens = _significant_tokens(str(best_row["name"]))
+        # Extra words may describe a different flavour or size.
+        if line_tokens.issubset(inv_tokens):
+            return best_row
+    return None
+
+
 def _apply_smart_split(
     conn: sqlite3.Connection,
     audited_lines: list[AuditedBillLineItem],
 ) -> SmartSplitPreview:
-    """Match audited bill lines to existing Inventory Items without auto-creating SKUs."""
+    """Match audited bill lines to existing Inventory Items without auto-creating junk SKUs."""
     inv_rows = conn.execute(
         "SELECT id, sku, name, quantity, unit FROM inventory ORDER BY id ASC"
     ).fetchall()
@@ -387,8 +472,7 @@ def _apply_smart_split(
     unmatched_items: list[SmartSplitUnmatchedItem] = []
 
     for line in audited_lines:
-        key = _normalize_key(line.name)
-        inv_row = by_name.get(key) or by_sku.get(key)
+        inv_row = _match_bill_line_to_inventory(line.name, inv_rows, by_name, by_sku)
         if inv_row is not None and line.quantity > 0:
             inv_id = int(inv_row["id"])
             before = running_qty[inv_id]

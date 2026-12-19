@@ -1,4 +1,4 @@
-"""Deterministic Nepal factory demo seed data and idempotent reset."""
+"""Deterministic minimal Nepal demo seed data in NPR and idempotent reset."""
 
 from __future__ import annotations
 
@@ -24,179 +24,122 @@ ALL_TABLES: tuple[str, ...] = (
 
 SEED_INVENTORY: tuple[dict[str, Any], ...] = (
     {
+        "sku": "SNK-001",
+        "name": "Biscuits",
+        "category": "Snacks & Noodles",
+        "quantity": 240.0,
+        "unit": "packet",
+        "reorder_threshold": 40.0,
+        "unit_cost": 18.0,
+        "selling_price": 25.0,
+        "supplier_name": "Nepal Biscuit & Bakery Depot",
+        "supplier_contact": "+977-9801345566",
+        "updated_at": "2026-12-15T09:00:00Z",
+    },
+    {
+        "sku": "DRY-001",
+        "name": "Whole Milk",
+        "category": "Dairy & Confectionery",
+        "quantity": 24.0,
+        "unit": "Gallon",
+        "reorder_threshold": 6.0,
+        "unit_cost": 280.0,
+        "selling_price": 350.0,
+        "supplier_name": "Lalitpur Dairy Depot",
+        "supplier_contact": "+977-9801667788",
+        "updated_at": "2026-12-15T09:05:00Z",
+    },
+    {
+        "sku": "SNK-002",
+        "name": "Wai Wai Noodles",
+        "category": "Snacks & Noodles",
+        "quantity": 12.0,
+        "unit": "packet",
+        "reorder_threshold": 20.0,
+        "unit_cost": 18.0,
+        "selling_price": 25.0,
+        "supplier_name": "CG Foods Wholesale Hub",
+        "supplier_contact": "+977-9801334455",
+        "updated_at": "2026-12-15T09:10:00Z",
+    },
+    {
         "sku": "BEV-001",
-        "name": "Frooti Mango Pack",
+        "name": "Frooti Pack",
         "category": "Beverages",
         "quantity": 48.0,
-        "unit": "packs",
+        "unit": "pack",
         "reorder_threshold": 20.0,
         "unit_cost": 95.0,
         "selling_price": 120.0,
         "supplier_name": "Himalayan Beverage Distributors",
         "supplier_contact": "+977-9801122334",
-        "updated_at": "2026-12-15T09:00:00Z",
-    },
-    {
-        "sku": "BEV-002",
-        "name": "Real Apple Juice 1L",
-        "category": "Beverages",
-        "quantity": 12.0,
-        "unit": "packs",
-        "reorder_threshold": 15.0,
-        "unit_cost": 210.0,
-        "selling_price": 260.0,
-        "supplier_name": "Himalayan Beverage Distributors",
-        "supplier_contact": "+977-9801122334",
-        "updated_at": "2026-12-15T09:05:00Z",
-    },
-    {
-        "sku": "BEV-003",
-        "name": "Aquafina Water Case",
-        "category": "Beverages",
-        "quantity": 30.0,
-        "unit": "cases",
-        "reorder_threshold": 10.0,
-        "unit_cost": 180.0,
-        "selling_price": 220.0,
-        "supplier_name": "Kathmandu Bottlers Pvt. Ltd.",
-        "supplier_contact": "+977-9801223344",
-        "updated_at": "2026-12-15T09:10:00Z",
-    },
-    {
-        "sku": "SNK-001",
-        "name": "Wai Wai Chicken Noodles Carton",
-        "category": "Snacks & Noodles",
-        "quantity": 8.0,
-        "unit": "cartons",
-        "reorder_threshold": 10.0,
-        "unit_cost": 520.0,
-        "selling_price": 600.0,
-        "supplier_name": "CG Foods Wholesale Hub",
-        "supplier_contact": "+977-9801334455",
         "updated_at": "2026-12-15T09:15:00Z",
     },
     {
-        "sku": "SNK-002",
-        "name": "Current Hot & Spicy Noodles Carton",
-        "category": "Snacks & Noodles",
-        "quantity": 22.0,
-        "unit": "cartons",
-        "reorder_threshold": 10.0,
-        "unit_cost": 680.0,
-        "selling_price": 780.0,
-        "supplier_name": "Yashoda Foods Supply",
-        "supplier_contact": "+977-9801445566",
-        "updated_at": "2026-12-15T09:20:00Z",
-    },
-    {
-        "sku": "SNK-003",
-        "name": "Lays Classic Salted Box",
-        "category": "Snacks & Noodles",
-        "quantity": 15.0,
-        "unit": "boxes",
-        "reorder_threshold": 15.0,
-        "unit_cost": 350.0,
-        "selling_price": 420.0,
-        "supplier_name": "Valley Snack Distributors",
-        "supplier_contact": "+977-9801556677",
-        "updated_at": "2026-12-15T09:25:00Z",
-    },
-    {
-        "sku": "DRY-001",
-        "name": "DDC Butter 500g",
-        "category": "Dairy & Confectionery",
-        "quantity": 25.0,
-        "unit": "packs",
-        "reorder_threshold": 10.0,
-        "unit_cost": 460.0,
-        "selling_price": 540.0,
-        "supplier_name": "Lalitpur Dairy Depot",
-        "supplier_contact": "+977-9801667788",
-        "updated_at": "2026-12-15T09:30:00Z",
-    },
-    {
-        "sku": "DRY-002",
-        "name": "Dairy Milk Silk Display Box",
-        "category": "Dairy & Confectionery",
-        "quantity": 18.0,
-        "unit": "boxes",
-        "reorder_threshold": 8.0,
-        "unit_cost": 950.0,
-        "selling_price": 1150.0,
-        "supplier_name": "Kathmandu Confectionery Co.",
-        "supplier_contact": "+977-9801778899",
-        "updated_at": "2026-12-15T09:35:00Z",
-    },
-    {
-        "sku": "RAW-001",
-        "name": "Refined Sugar Sack 50kg",
-        "category": "Raw Materials & Packaging",
-        "quantity": 4.0,
-        "unit": "sacks",
-        "reorder_threshold": 6.0,
-        "unit_cost": 4800.0,
-        "selling_price": 5200.0,
+        "sku": "GRO-001",
+        "name": "Cooking Oil",
+        "category": "Groceries & Essentials",
+        "quantity": 10.0,
+        "unit": "liter",
+        "reorder_threshold": 12.0,
+        "unit_cost": 240.0,
+        "selling_price": 290.0,
         "supplier_name": "Birgunj Agro Traders",
         "supplier_contact": "+977-9801889900",
-        "updated_at": "2026-12-15T09:40:00Z",
-    },
-    {
-        "sku": "RAW-002",
-        "name": "Corrugated Shipping Cartons",
-        "category": "Raw Materials & Packaging",
-        "quantity": 120.0,
-        "unit": "pieces",
-        "reorder_threshold": 40.0,
-        "unit_cost": 45.0,
-        "selling_price": 60.0,
-        "supplier_name": "Patan Packaging Works",
-        "supplier_contact": "+977-9801990011",
-        "updated_at": "2026-12-15T09:45:00Z",
+        "updated_at": "2026-12-15T09:20:00Z",
     },
 )
 
 SEED_CUSTOMERS: tuple[dict[str, Any], ...] = (
     {
-        "name": "Ramesh",
+        "name": "Nitin Sharma",
         "phone": "+977-9841001122",
         "address": "Kalimati, Kathmandu",
         "udharo_balance": 0.0,
-        "total_purchases": 3600.0,
-        "total_paid": 3600.0,
-        "notes": "Regular beverage buyer from Kalimati wholesale market.",
+        "total_purchases": 1900.0,
+        "total_paid": 1900.0,
+        "notes": "Regular customer for biscuits and fresh milk.",
+        "party_type": "customer",
+        "is_favorite": 1,
         "created_at": "2026-12-01T08:00:00Z",
         "updated_at": "2026-12-10T10:30:00Z",
+    },
+    {
+        "name": "Ramesh Traders",
+        "phone": "+977-9841112233",
+        "address": "New Road, Kathmandu",
+        "udharo_balance": 0.0,
+        "total_purchases": 3600.0,
+        "total_paid": 3600.0,
+        "notes": "Favourite wholesale retailer settling in cash.",
+        "party_type": "retailer",
+        "is_favorite": 1,
+        "created_at": "2026-12-02T08:30:00Z",
+        "updated_at": "2026-12-11T11:00:00Z",
     },
     {
         "name": "Sita Kirana Store",
         "phone": "+977-9841223344",
         "address": "Baneshwor, Kathmandu",
-        "udharo_balance": 4800.0,
-        "total_purchases": 12000.0,
-        "total_paid": 7200.0,
-        "notes": "Pays in weekly installments.",
-        "created_at": "2026-12-02T08:30:00Z",
-        "updated_at": "2026-12-14T15:00:00Z",
+        "udharo_balance": 1450.0,
+        "total_purchases": 1450.0,
+        "total_paid": 0.0,
+        "notes": "Small explicit credit balance on cooking oil order.",
+        "party_type": "customer",
+        "is_favorite": 0,
+        "created_at": "2026-12-03T09:00:00Z",
+        "updated_at": "2026-12-12T14:00:00Z",
     },
     {
         "name": "Himalayan Mart",
         "phone": "+977-9851334455",
         "address": "Jawalakhel, Lalitpur",
-        "udharo_balance": 7800.0,
-        "total_purchases": 7800.0,
-        "total_paid": 0.0,
-        "notes": "15-day credit terms on noodles and beverages.",
-        "created_at": "2026-12-03T09:00:00Z",
-        "updated_at": "2026-12-11T11:00:00Z",
-    },
-    {
-        "name": "Pokhara Retail Mart",
-        "phone": "+977-9856445566",
-        "address": "Lakeside, Pokhara",
         "udharo_balance": 0.0,
-        "total_purchases": 11500.0,
-        "total_paid": 11500.0,
-        "notes": "Always settles in full via bank transfer.",
+        "total_purchases": 0.0,
+        "total_paid": 0.0,
+        "notes": "Retail trade partner in Lalitpur.",
+        "party_type": "retailer",
+        "is_favorite": 0,
         "created_at": "2026-12-04T09:30:00Z",
         "updated_at": "2026-12-13T16:15:00Z",
     },
@@ -204,7 +147,7 @@ SEED_CUSTOMERS: tuple[dict[str, Any], ...] = (
 
 
 def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
-    """Populate all tables with deterministic Nepal factory demo data."""
+    """Populate all tables with deterministic minimal Nepal demo data in NPR."""
     conn.executemany(
         """
         INSERT INTO inventory (
@@ -224,10 +167,10 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
             """
             INSERT INTO customers (
                 name, phone, address, udharo_balance, total_purchases,
-                total_paid, notes, created_at, updated_at
+                total_paid, notes, party_type, is_favorite, created_at, updated_at
             ) VALUES (
                 :name, :phone, :address, :udharo_balance, :total_purchases,
-                :total_paid, :notes, :created_at, :updated_at
+                :total_paid, :notes, :party_type, :is_favorite, :created_at, :updated_at
             )
             """,
             customer,
@@ -235,21 +178,36 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
         assert cursor.lastrowid is not None
         customer_ids[customer["name"]] = cursor.lastrowid
 
-    # 10 transactions: 9 verified + 1 flagged supplier bill -> Silver tier (~72 Hygiene Score).
+    # 5 clean verified transactions: 2 paid sales, 1 explicit credit sale, 1 purchase, 1 expense.
     transactions: list[dict[str, Any]] = [
         {
             "type": "sale",
-            "vendor_or_customer": "Ramesh",
-            "customer_id": customer_ids["Ramesh"],
+            "vendor_or_customer": "Nitin Sharma",
+            "customer_id": customer_ids["Nitin Sharma"],
             "payment_status": "paid",
-            "paid_amount": 3600.0,
+            "paid_amount": 1900.0,
             "udharo_amount": 0.0,
             "items_json": json.dumps(
-                [{"name": "Frooti Mango Pack", "quantity": 30, "unit_price": 120.0, "total": 3600.0}]
+                [
+                    {
+                        "name": "Biscuits",
+                        "unit": "packet",
+                        "quantity": 20,
+                        "unit_price": 25.0,
+                        "total": 500.0,
+                    },
+                    {
+                        "name": "Whole Milk",
+                        "unit": "Gallon",
+                        "quantity": 4,
+                        "unit_price": 350.0,
+                        "total": 1400.0,
+                    },
+                ]
             ),
-            "subtotal": 3600.0,
+            "subtotal": 1900.0,
             "tax": 0.0,
-            "total_amount": 3600.0,
+            "total_amount": 1900.0,
             "bill_number": "SAL-2026-001",
             "bill_date": "2026-12-10",
             "bill_image_path": None,
@@ -259,233 +217,114 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
         },
         {
             "type": "sale",
-            "vendor_or_customer": "Sita Kirana Store",
-            "customer_id": customer_ids["Sita Kirana Store"],
-            "payment_status": "partial",
-            "paid_amount": 4200.0,
-            "udharo_amount": 7800.0,
-            "items_json": json.dumps(
-                [
-                    {
-                        "name": "Wai Wai Chicken Noodles Carton",
-                        "quantity": 20,
-                        "unit_price": 600.0,
-                        "total": 12000.0,
-                    }
-                ]
-            ),
-            "subtotal": 12000.0,
-            "tax": 0.0,
-            "total_amount": 12000.0,
-            "bill_number": "SAL-2026-002",
-            "bill_date": "2026-12-10",
-            "bill_image_path": None,
-            "audit_status": "verified",
-            "audit_notes": "Partial payment recorded with remaining Udharo.",
-            "created_at": "2026-12-10T14:00:00Z",
-        },
-        {
-            "type": "customer_payment",
-            "vendor_or_customer": "Sita Kirana Store",
-            "customer_id": customer_ids["Sita Kirana Store"],
+            "vendor_or_customer": "Ramesh Traders",
+            "customer_id": customer_ids["Ramesh Traders"],
             "payment_status": "paid",
-            "paid_amount": 3000.0,
+            "paid_amount": 3600.0,
             "udharo_amount": 0.0,
-            "items_json": json.dumps([]),
-            "subtotal": 3000.0,
-            "tax": 0.0,
-            "total_amount": 3000.0,
-            "bill_number": "PAY-2026-001",
-            "bill_date": "2026-12-14",
-            "bill_image_path": None,
-            "audit_status": "verified",
-            "audit_notes": "Udharo installment received in cash.",
-            "created_at": "2026-12-14T15:00:00Z",
-        },
-        {
-            "type": "sale",
-            "vendor_or_customer": "Himalayan Mart",
-            "customer_id": customer_ids["Himalayan Mart"],
-            "payment_status": "udharo",
-            "paid_amount": 0.0,
-            "udharo_amount": 7800.0,
             "items_json": json.dumps(
                 [
                     {
-                        "name": "Current Hot & Spicy Noodles Carton",
-                        "quantity": 10,
-                        "unit_price": 780.0,
-                        "total": 7800.0,
+                        "name": "Frooti Pack",
+                        "unit": "pack",
+                        "quantity": 30,
+                        "unit_price": 120.0,
+                        "total": 3600.0,
                     }
                 ]
             ),
-            "subtotal": 7800.0,
+            "subtotal": 3600.0,
             "tax": 0.0,
-            "total_amount": 7800.0,
-            "bill_number": "SAL-2026-003",
+            "total_amount": 3600.0,
+            "bill_number": "SAL-2026-002",
             "bill_date": "2026-12-11",
             "bill_image_path": None,
             "audit_status": "verified",
-            "audit_notes": "Credit sale recorded on Udharo.",
+            "audit_notes": "Cash sale verified.",
             "created_at": "2026-12-11T11:00:00Z",
         },
         {
             "type": "sale",
-            "vendor_or_customer": "Pokhara Retail Mart",
-            "customer_id": customer_ids["Pokhara Retail Mart"],
-            "payment_status": "paid",
-            "paid_amount": 11500.0,
-            "udharo_amount": 0.0,
+            "vendor_or_customer": "Sita Kirana Store",
+            "customer_id": customer_ids["Sita Kirana Store"],
+            "payment_status": "udharo",
+            "paid_amount": 0.0,
+            "udharo_amount": 1450.0,
             "items_json": json.dumps(
                 [
                     {
-                        "name": "Dairy Milk Silk Display Box",
-                        "quantity": 10,
-                        "unit_price": 1150.0,
-                        "total": 11500.0,
+                        "name": "Cooking Oil",
+                        "unit": "liter",
+                        "quantity": 5,
+                        "unit_price": 290.0,
+                        "total": 1450.0,
                     }
                 ]
             ),
-            "subtotal": 11500.0,
+            "subtotal": 1450.0,
             "tax": 0.0,
-            "total_amount": 11500.0,
-            "bill_number": "SAL-2026-004",
-            "bill_date": "2026-12-13",
-            "bill_image_path": None,
-            "audit_status": "verified",
-            "audit_notes": "Settled via bank transfer.",
-            "created_at": "2026-12-13T16:15:00Z",
-        },
-        {
-            "type": "sale",
-            "vendor_or_customer": "Kathmandu Walk-in Wholesale",
-            "customer_id": None,
-            "payment_status": "paid",
-            "paid_amount": 22000.0,
-            "udharo_amount": 0.0,
-            "items_json": json.dumps(
-                [
-                    {
-                        "name": "Aquafina Water Case",
-                        "quantity": 100,
-                        "unit_price": 220.0,
-                        "total": 22000.0,
-                    }
-                ]
-            ),
-            "subtotal": 22000.0,
-            "tax": 0.0,
-            "total_amount": 22000.0,
-            "bill_number": "SAL-2026-005",
-            "bill_date": "2026-12-14",
-            "bill_image_path": None,
-            "audit_status": "verified",
-            "audit_notes": "Counter wholesale cash sale.",
-            "created_at": "2026-12-14T12:00:00Z",
-        },
-        {
-            "type": "purchase",
-            "vendor_or_customer": "CG Foods Wholesale Hub",
-            "customer_id": None,
-            "payment_status": "paid",
-            "paid_amount": 10400.0,
-            "udharo_amount": 0.0,
-            "items_json": json.dumps(
-                [
-                    {
-                        "name": "Wai Wai Chicken Noodles Carton",
-                        "quantity": 20,
-                        "unit_price": 520.0,
-                        "total": 10400.0,
-                    }
-                ]
-            ),
-            "subtotal": 10400.0,
-            "tax": 0.0,
-            "total_amount": 10400.0,
-            "bill_number": "BILL-CG-2026-019",
-            "bill_date": "2026-12-08",
-            "bill_image_path": None,
-            "audit_status": "verified",
-            "audit_notes": "Supplier bill math verified.",
-            "created_at": "2026-12-08T11:30:00Z",
-        },
-        {
-            "type": "purchase",
-            "vendor_or_customer": "Birgunj Agro Traders",
-            "customer_id": None,
-            "payment_status": "paid",
-            "paid_amount": 14400.0,
-            "udharo_amount": 0.0,
-            "items_json": json.dumps(
-                [
-                    {
-                        "name": "Refined Sugar Sack 50kg",
-                        "quantity": 3,
-                        "unit_price": 4800.0,
-                        "total": 14400.0,
-                    }
-                ]
-            ),
-            "subtotal": 14400.0,
-            "tax": 0.0,
-            "total_amount": 14400.0,
-            "bill_number": "BILL-BAT-2026-008",
-            "bill_date": "2026-12-09",
-            "bill_image_path": None,
-            "audit_status": "verified",
-            "audit_notes": "Supplier bill math verified.",
-            "created_at": "2026-12-09T13:20:00Z",
-        },
-        {
-            "type": "expense",
-            "vendor_or_customer": "NEA Electricity & Local Delivery",
-            "customer_id": None,
-            "payment_status": "paid",
-            "paid_amount": 4500.0,
-            "udharo_amount": 0.0,
-            "items_json": json.dumps(
-                [{"name": "Factory Power & Delivery Fuel", "quantity": 1, "unit_price": 4500.0, "total": 4500.0}]
-            ),
-            "subtotal": 4500.0,
-            "tax": 0.0,
-            "total_amount": 4500.0,
-            "bill_number": "EXP-2026-012",
+            "total_amount": 1450.0,
+            "bill_number": "SAL-2026-003",
             "bill_date": "2026-12-12",
             "bill_image_path": None,
             "audit_status": "verified",
-            "audit_notes": "Monthly utility and dispatch expense.",
-            "created_at": "2026-12-12T17:00:00Z",
+            "audit_notes": "Credit sale recorded on explicit request.",
+            "created_at": "2026-12-12T14:00:00Z",
         },
         {
             "type": "purchase",
             "vendor_or_customer": "Himalayan Beverage Distributors",
             "customer_id": None,
             "payment_status": "paid",
-            "paid_amount": 12500.0,
+            "paid_amount": 1900.0,
             "udharo_amount": 0.0,
             "items_json": json.dumps(
                 [
                     {
-                        "name": "Frooti Mango Pack",
-                        "quantity": 120,
+                        "name": "Frooti Pack",
+                        "unit": "pack",
+                        "quantity": 20,
                         "unit_price": 95.0,
-                        "total": 11400.0,
+                        "total": 1900.0,
                     }
                 ]
             ),
-            "subtotal": 11400.0,
+            "subtotal": 1900.0,
             "tax": 0.0,
-            "total_amount": 12500.0,
-            "bill_number": "BILL-HBD-2026-041",
+            "total_amount": 1900.0,
+            "bill_number": "BILL-HBD-2026-019",
+            "bill_date": "2026-12-13",
+            "bill_image_path": None,
+            "audit_status": "verified",
+            "audit_notes": "Supplier bill math verified.",
+            "created_at": "2026-12-13T11:30:00Z",
+        },
+        {
+            "type": "expense",
+            "vendor_or_customer": "NEA Electricity & Local Delivery",
+            "customer_id": None,
+            "payment_status": "paid",
+            "paid_amount": 850.0,
+            "udharo_amount": 0.0,
+            "items_json": json.dumps(
+                [
+                    {
+                        "name": "Shop Power & Local Delivery",
+                        "quantity": 1,
+                        "unit_price": 850.0,
+                        "total": 850.0,
+                    }
+                ]
+            ),
+            "subtotal": 850.0,
+            "tax": 0.0,
+            "total_amount": 850.0,
+            "bill_number": "EXP-2026-001",
             "bill_date": "2026-12-14",
             "bill_image_path": None,
-            "audit_status": "flagged",
-            "audit_notes": (
-                "Printed total (Rs. 12,500) exceeds computed line items + tax "
-                "(Rs. 11,400) by Rs. 1,100."
-            ),
-            "created_at": "2026-12-14T18:00:00Z",
+            "audit_status": "verified",
+            "audit_notes": "Operating utility and dispatch expense.",
+            "created_at": "2026-12-14T17:00:00Z",
         },
     ]
 
@@ -510,67 +349,43 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
         assert cursor.lastrowid is not None
         tx_ids.append(cursor.lastrowid)
 
-    # Customer ledger entries matching each customer's transactions and running Udharo balance.
+    # Customer ledger entries matching each customer's transactions and running credit balance.
     ledger_entries: list[dict[str, Any]] = [
         {
-            "customer_id": customer_ids["Ramesh"],
+            "customer_id": customer_ids["Nitin Sharma"],
             "transaction_id": tx_ids[0],
             "entry_type": "sale_paid",
             "items_json": transactions[0]["items_json"],
+            "total_amount": 1900.0,
+            "paid_amount": 1900.0,
+            "udharo_delta": 0.0,
+            "balance_after": 0.0,
+            "notes": "Paid in cash at counter.",
+            "created_at": "2026-12-10T10:30:00Z",
+        },
+        {
+            "customer_id": customer_ids["Ramesh Traders"],
+            "transaction_id": tx_ids[1],
+            "entry_type": "sale_paid",
+            "items_json": transactions[1]["items_json"],
             "total_amount": 3600.0,
             "paid_amount": 3600.0,
             "udharo_delta": 0.0,
             "balance_after": 0.0,
             "notes": "Paid in full at pickup.",
-            "created_at": "2026-12-10T10:30:00Z",
-        },
-        {
-            "customer_id": customer_ids["Sita Kirana Store"],
-            "transaction_id": tx_ids[1],
-            "entry_type": "sale_partial",
-            "items_json": transactions[1]["items_json"],
-            "total_amount": 12000.0,
-            "paid_amount": 4200.0,
-            "udharo_delta": 7800.0,
-            "balance_after": 7800.0,
-            "notes": "Paid Rs. 4,200 upfront; Rs. 7,800 on Udharo.",
-            "created_at": "2026-12-10T14:00:00Z",
+            "created_at": "2026-12-11T11:00:00Z",
         },
         {
             "customer_id": customer_ids["Sita Kirana Store"],
             "transaction_id": tx_ids[2],
-            "entry_type": "payment",
-            "items_json": json.dumps([]),
-            "total_amount": 3000.0,
-            "paid_amount": 3000.0,
-            "udharo_delta": -3000.0,
-            "balance_after": 4800.0,
-            "notes": "Cash Udharo installment.",
-            "created_at": "2026-12-14T15:00:00Z",
-        },
-        {
-            "customer_id": customer_ids["Himalayan Mart"],
-            "transaction_id": tx_ids[3],
             "entry_type": "sale_udharo",
-            "items_json": transactions[3]["items_json"],
-            "total_amount": 7800.0,
+            "items_json": transactions[2]["items_json"],
+            "total_amount": 1450.0,
             "paid_amount": 0.0,
-            "udharo_delta": 7800.0,
-            "balance_after": 7800.0,
-            "notes": "Full order taken on Udharo.",
-            "created_at": "2026-12-11T11:00:00Z",
-        },
-        {
-            "customer_id": customer_ids["Pokhara Retail Mart"],
-            "transaction_id": tx_ids[4],
-            "entry_type": "sale_paid",
-            "items_json": transactions[4]["items_json"],
-            "total_amount": 11500.0,
-            "paid_amount": 11500.0,
-            "udharo_delta": 0.0,
-            "balance_after": 0.0,
-            "notes": "Paid via bank transfer.",
-            "created_at": "2026-12-13T16:15:00Z",
+            "udharo_delta": 1450.0,
+            "balance_after": 1450.0,
+            "notes": "Credit balance due on cooking oil order.",
+            "created_at": "2026-12-12T14:00:00Z",
         },
     ]
 
@@ -589,7 +404,7 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
         ledger_entries,
     )
 
-    # Active alerts: low-stock items + 1 unresolved bill discrepancy (Silver tier start) + overdue Udharo.
+    # Active alerts: low-stock items + open credit balance alert.
     alerts: list[dict[str, Any]] = []
     for item in SEED_INVENTORY:
         if float(item["quantity"]) <= float(item["reorder_threshold"]):
@@ -615,22 +430,10 @@ def _insert_seed_data(conn: sqlite3.Connection) -> dict[str, int]:
 
     alerts.append(
         {
-            "severity": "critical",
-            "alert_type": "bill_discrepancy",
-            "message": (
-                "Unresolved bill discrepancy on BILL-HBD-2026-041 from Himalayan Beverage "
-                "Distributors: printed total Rs. 12,500 differs from computed Rs. 11,400 by Rs. 1,100."
-            ),
-            "is_resolved": 0,
-            "created_at": "2026-12-14T18:05:00Z",
-        }
-    )
-    alerts.append(
-        {
             "severity": "warning",
             "alert_type": "udharo_overdue",
             "message": (
-                "Unpaid Udharo balance: Himalayan Mart owes Rs. 7,800 from December 11, 2026."
+                "Credit balance due: Sita Kirana Store owes Rs. 1,450 from December 12, 2026."
             ),
             "is_resolved": 0,
             "created_at": "2026-12-15T10:05:00Z",

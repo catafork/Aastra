@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
+from zoneinfo import ZoneInfo
 
 _MARKDOWN_LINK_PATTERN = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _MARKDOWN_PATTERN = re.compile(r"[`*_#~]+")
@@ -38,3 +41,17 @@ def sanitize_tts(text: str) -> str:
     cleaned = _MARKDOWN_PATTERN.sub("", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
+
+
+def business_date() -> str:
+    """Nepal trading day. Audit timestamps remain UTC."""
+    return datetime.now(ZoneInfo("Asia/Kathmandu")).date().isoformat()
+
+
+def line_total(quantity: float, price: float) -> float:
+    """Round once to the nearest paisa after multiplying decimal inputs."""
+    return float(
+        (Decimal(str(quantity)) * Decimal(str(price))).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+    )
