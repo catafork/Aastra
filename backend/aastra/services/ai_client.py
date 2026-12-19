@@ -70,6 +70,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_loan_readiness",
+            "description": "Compute the factory's NPR Loan-Readiness Report, Record Hygiene Score, tier (Bronze/Silver/Gold), and eligible credit estimate.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "get_business_pulse",
             "description": "Get prioritized Business Pulse suggestions from live low stock, Udharo, discrepancies, and top movers.",
             "parameters": {"type": "object", "properties": {}},
@@ -445,6 +453,26 @@ def _mock_decide(
             tool_name="get_customer_space",
             arguments={"customer_name": str(matched_customer["name"])} if matched_customer else {},
         )
+
+    if any(
+        kw in lowered
+        for kw in (
+            "loan",
+            "loan readiness",
+            "eligible credit",
+            "credit tier",
+            "credit limit",
+            "credit score",
+            "hygiene score",
+            "record hygiene",
+            "gold tier",
+            "silver tier",
+            "bronze tier",
+            "borrow",
+            "financing",
+        )
+    ):
+        return ToolDecision(tool_name="get_loan_readiness", arguments={})
 
     if any(kw in lowered for kw in ("revenue", "profit", "expense", "finance", "financial")):
         return ToolDecision(tool_name="get_financial_summary", arguments={})

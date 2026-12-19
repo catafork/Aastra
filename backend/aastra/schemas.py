@@ -660,3 +660,89 @@ class SupplierResearchResponse(SpokenResponse):
     potential_savings_npr: float
     recommended_action: str
     research_log_id: int
+
+
+class TransactionItemResponse(BaseModel):
+    """Single confirmed Transaction inside the Finance Space."""
+
+    id: int
+    type: TransactionType
+    vendor_or_customer: str
+    customer_id: int | None = None
+    payment_status: PaymentStatus
+    paid_amount: float
+    udharo_amount: float
+    items: list[LineItem]
+    subtotal: float
+    tax: float
+    total_amount: float
+    bill_number: str | None = None
+    bill_date: str | None = None
+    audit_status: AuditStatus
+    audit_notes: str
+    created_at: str
+
+
+class TransactionsSummary(BaseModel):
+    """Aggregate NPR financial totals and audit counts for confirmed Transactions."""
+
+    total_transactions: int
+    verified_count: int
+    corrected_count: int
+    flagged_count: int
+    total_revenue_npr: float
+    total_expenses_npr: float
+    net_profit_npr: float
+
+
+class TransactionsSpaceResponse(SpokenResponse):
+    """Finance Space transactions listing with aggregate totals."""
+
+    summary: TransactionsSummary
+    transactions: list[TransactionItemResponse]
+
+
+LoanTier = Literal["Bronze", "Silver", "Gold"]
+FactorImpact = Literal["positive", "neutral", "negative"]
+
+
+class LoanFactorBreakdown(BaseModel):
+    """Plain-English explanation of one factor in the Loan-Readiness Report."""
+
+    key: str
+    label: str
+    value_display: str
+    impact: FactorImpact
+    explanation: str
+
+
+class LoanImprovementAction(BaseModel):
+    """Concrete action showing how to improve the Record Hygiene Score or credit eligibility."""
+
+    id: str
+    priority: SuggestionPriority
+    title: str
+    description: str
+    estimated_credit_unlock_npr: int
+    suggested_prompt: str
+
+
+class LoanReadinessResponse(SpokenResponse):
+    """Deterministic NPR Loan-Readiness Report with tier, credit estimate, and upgrade actions."""
+
+    total_revenue: float
+    total_expenses: float
+    net_profit: float
+    profit_margin: float
+    inventory_asset_value: float
+    total_udharo_receivable: float
+    total_transactions: int
+    verified_or_corrected_transactions: int
+    flagged_transactions: int
+    unresolved_discrepancy_alerts: int
+    record_hygiene_score: int
+    tier: LoanTier
+    eligible_credit_npr: int
+    max_credit_cap_npr: int
+    factors: list[LoanFactorBreakdown]
+    improvement_actions: list[LoanImprovementAction]

@@ -1,0 +1,473 @@
+"""Finance Space transactions view and deterministic NPR Loan-Readiness Engine."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import cast
+
+from aastra.db import db_session
+from aastra.formatting import format_npr, format_npr_spoken, sanitize_tts
+from aastra.schemas import (
+    AuditStatus,
+    FactorImpact,
+    HudState,
+    LineItem,
+    LoanFactorBreakdown,
+    LoanImprovementAction,
+    LoanReadinessResponse,
+    LoanTier,
+    PaymentStatus,
+    TransactionItemResponse,
+    TransactionsSpaceResponse,
+    TransactionsSummary,
+    TransactionType,
+)
+
+MAX_ELIGIBLE_CREDIT_NPR = 1_500_000
+DISCREPANCY_ALERT_PENALTY = 18
+GOLD_MIN_HYGIENE = 85
+GOLD_MIN_TRANSACTIONS = 5
+SILVER_MIN_HYGIENE = 65
+
+
+def _parse_line_items(raw_json: str) -> list[LineItem]:
+    """Safely parse stored items_json into LineItem models."""
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    items: list[LineItem] = []
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name", "")).strip()
+        if not name:
+            continue
+        items.append(
+            LineItem(
+                name=name,
+                quantity=round(float(entry.get("quantity", 0.0)), 2),
+                unit_price=round(float(entry.get("unit_price", 0.0)), 2),
+                total=round(float(entry.get("total", 0.0)), 2),
+            )
+        )
+    return items
+
+
+def get_transactions_space(
+    db_path: Path,
+    *,
+    tx_type: TransactionType | None = None,
+    audit_status: AuditStatus | None = None,
+) -> TransactionsSpaceResponse:
+    """Return confirmed Transactions with NPR totals and optional filtering."""
+    with db_session(db_path) as conn:
+        all_rows = conn.execute(
+            """
+            SELECT *
+            FROM transactions
+            ORDER BY created_at DESC, id DESC
+            """
+        ).fetchall()
+
+    total_revenue = round(
+        sum(float(r["total_amount"]) for r in all_rows if str(r["type"]) == "sale"),
+        2,
+    )
+    total_expenses = round(
+        sum(
+            float(r["total_amount"])
+            for r in all_rows
+            if str(r["type"]) in ("purchase", "expense")
+        ),
+        2,
+    )
+    net_profit = round(total_revenue - total_expenses, 2)
+
+    verified_count = sum(1 for r in all_rows if str(r["audit_status"]) == "verified")
+    corrected_count = sum(1 for r in all_rows if str(r["audit_status"]) == "corrected")
+    flagged_count = sum(1 for r in all_rows if str(r["audit_status"]) == "flagged")
+
+    filtered_rows = [
+        row
+        for row in all_rows
+        if (tx_type is None or str(row["type"]) == tx_type)
+        and (audit_status is None or str(row["audit_status"]) == audit_status)
+    ]
+
+    transactions = [
+        TransactionItemResponse(
+            id=int(row["id"]),
+            type=cast(TransactionType, str(row["type"])),
+            vendor_or_customer=str(row["vendor_or_customer"]),
+            customer_id=int(row["customer_id"]) if row["customer_id"] is not None else None,
+            payment_status=cast(PaymentStatus, str(row["payment_status"])),
+            paid_amount=round(float(row["paid_amount"]), 2),
+            udharo_amount=round(float(row["udharo_amount"]), 2),
+            items=_parse_line_items(str(row["items_json"])),
+            subtotal=round(float(row["subtotal"]), 2),
+            tax=round(float(row["tax"]), 2),
+            total_amount=round(float(row["total_amount"]), 2),
+            bill_number=str(row["bill_number"]) if row["bill_number"] is not None else None,
+            bill_date=str(row["bill_date"]) if row["bill_date"] is not None else None,
+            audit_status=cast(AuditStatus, str(row["audit_status"])),
+            audit_notes=str(row["audit_notes"] or ""),
+            created_at=str(row["created_at"]),
+        )
+        for row in filtered_rows
+    ]
+
+    summary = TransactionsSummary(
+        total_transactions=len(all_rows),
+        verified_count=verified_count,
+        corrected_count=corrected_count,
+        flagged_count=flagged_count,
+        total_revenue_npr=total_revenue,
+        total_expenses_npr=total_expenses,
+        net_profit_npr=net_profit,
+    )
+
+    hud_state: HudState = "alert" if flagged_count > 0 else "idle"
+    flagged_clause = (
+        f" {flagged_count} transaction{'s are' if flagged_count != 1 else ' is'} currently flagged."
+        if flagged_count > 0
+        else " All transactions are verified or corrected."
+    )
+    tts_text = sanitize_tts(
+        f"Finance ledger loaded with {len(all_rows)} confirmed transactions. "
+        f"Revenue is {format_npr_spoken(total_revenue)}, expenses are "
+        f"{format_npr_spoken(total_expenses)}, and net profit is "
+        f"{format_npr_spoken(net_profit)}.{flagged_clause}"
+    )
+
+    return TransactionsSpaceResponse(
+        summary=summary,
+        transactions=transactions,
+        hud_state=hud_state,
+        tts_text=tts_text,
+    )
+
+
+def _compute_eligible_credit(
+    *,
+    total_revenue: float,
+    inventory_asset_value: float,
+    hygiene_score: int,
+) -> int:
+    """Compute collateral-free NPR credit estimate capped at NPR 15,00,000."""
+    base_capacity = 0.35 * max(0.0, total_revenue) + 0.25 * max(0.0, inventory_asset_value)
+    estimate = round(base_capacity * (hygiene_score / 100.0))
+    return max(0, min(MAX_ELIGIBLE_CREDIT_NPR, int(estimate)))
+
+
+def _assign_loan_tier(
+    *,
+    hygiene_score: int,
+    net_profit: float,
+    total_transactions: int,
+) -> LoanTier:
+    """Assign Bronze, Silver, or Gold tier strictly per SPEC.md."""
+    if (
+        hygiene_score >= GOLD_MIN_HYGIENE
+        and net_profit > 0
+        and total_transactions >= GOLD_MIN_TRANSACTIONS
+    ):
+        return "Gold"
+    if hygiene_score >= SILVER_MIN_HYGIENE and net_profit >= 0:
+        return "Silver"
+    return "Bronze"
+
+
+def get_loan_readiness_report(db_path: Path) -> LoanReadinessResponse:
+    """Deterministically compute the NPR Loan-Readiness Report directly from SQLite."""
+    with db_session(db_path) as conn:
+        tx_rows = conn.execute(
+            """
+            SELECT type, total_amount, audit_status, bill_number, vendor_or_customer
+            FROM transactions
+            """
+        ).fetchall()
+        inv_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(quantity * unit_cost), 0.0) AS asset_value
+            FROM inventory
+            """
+        ).fetchone()
+        cust_row = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(udharo_balance), 0.0) AS total_udharo,
+                SUM(CASE WHEN udharo_balance > 0 THEN 1 ELSE 0 END) AS open_udharo_count
+            FROM customers
+            """
+        ).fetchone()
+        discrepancy_row = conn.execute(
+            """
+            SELECT COUNT(*) AS count
+            FROM alerts
+            WHERE alert_type = 'bill_discrepancy' AND is_resolved = 0
+            """
+        ).fetchone()
+
+    total_revenue = round(
+        sum(float(r["total_amount"]) for r in tx_rows if str(r["type"]) == "sale"),
+        2,
+    )
+    total_expenses = round(
+        sum(
+            float(r["total_amount"])
+            for r in tx_rows
+            if str(r["type"]) in ("purchase", "expense")
+        ),
+        2,
+    )
+    net_profit = round(total_revenue - total_expenses, 2)
+    profit_margin = round((net_profit / total_revenue) * 100.0, 2) if total_revenue > 0 else 0.0
+
+    inventory_asset_value = round(float(inv_row["asset_value"]) if inv_row else 0.0, 2)
+    total_udharo_receivable = round(float(cust_row["total_udharo"]) if cust_row else 0.0, 2)
+    open_udharo_count = int(cust_row["open_udharo_count"] or 0) if cust_row else 0
+
+    total_transactions = len(tx_rows)
+    verified_or_corrected = sum(
+        1 for r in tx_rows if str(r["audit_status"]) in ("verified", "corrected")
+    )
+    flagged_rows = [r for r in tx_rows if str(r["audit_status"]) == "flagged"]
+    flagged_transactions = len(flagged_rows)
+    unresolved_discrepancy_alerts = int(discrepancy_row["count"]) if discrepancy_row else 0
+
+    if total_transactions == 0:
+        hygiene_score = 0
+    else:
+        verified_pct = (verified_or_corrected / total_transactions) * 100.0
+        raw_hygiene = round(
+            verified_pct - (DISCREPANCY_ALERT_PENALTY * unresolved_discrepancy_alerts)
+        )
+        hygiene_score = max(0, min(100, int(raw_hygiene)))
+
+    tier = _assign_loan_tier(
+        hygiene_score=hygiene_score,
+        net_profit=net_profit,
+        total_transactions=total_transactions,
+    )
+    eligible_credit_npr = _compute_eligible_credit(
+        total_revenue=total_revenue,
+        inventory_asset_value=inventory_asset_value,
+        hygiene_score=hygiene_score,
+    )
+
+    # Plain-English factor breakdown
+    hygiene_impact: FactorImpact = (
+        "positive" if hygiene_score >= GOLD_MIN_HYGIENE else ("neutral" if hygiene_score >= SILVER_MIN_HYGIENE else "negative")
+    )
+    profit_impact: FactorImpact = (
+        "positive" if net_profit > 0 else ("neutral" if net_profit == 0 else "negative")
+    )
+    udharo_impact: FactorImpact = (
+        "positive"
+        if total_udharo_receivable == 0
+        else ("negative" if total_revenue > 0 and total_udharo_receivable > 0.35 * total_revenue else "neutral")
+    )
+    tx_impact: FactorImpact = (
+        "positive" if total_transactions >= GOLD_MIN_TRANSACTIONS else "neutral"
+    )
+
+    factors: list[LoanFactorBreakdown] = [
+        LoanFactorBreakdown(
+            key="record_hygiene",
+            label="Record Hygiene Score",
+            value_display=f"{hygiene_score} / 100",
+            impact=hygiene_impact,
+            explanation=(
+                f"{verified_or_corrected} of {total_transactions} confirmed transactions are "
+                f"verified or corrected, with {unresolved_discrepancy_alerts} unresolved bill "
+                f"discrepancy alert{'s' if unresolved_discrepancy_alerts != 1 else ''}."
+            ),
+        ),
+        LoanFactorBreakdown(
+            key="profitability",
+            label="Profitability & Margin",
+            value_display=f"{format_npr(net_profit)} ({profit_margin:.2f}% margin)",
+            impact=profit_impact,
+            explanation=(
+                f"Confirmed sales revenue is {format_npr(total_revenue)} against "
+                f"{format_npr(total_expenses)} in purchases and operating expenses."
+            ),
+        ),
+        LoanFactorBreakdown(
+            key="inventory_assets",
+            label="Inventory Asset Value",
+            value_display=format_npr(inventory_asset_value),
+            impact="positive" if inventory_asset_value > 0 else "negative",
+            explanation=(
+                "Live stock on hand valued at unit cost contributes 25% weight toward your "
+                "collateral-free credit capacity."
+            ),
+        ),
+        LoanFactorBreakdown(
+            key="udharo_receivable",
+            label="Outstanding Customer Udharo",
+            value_display=format_npr(total_udharo_receivable),
+            impact=udharo_impact,
+            explanation=(
+                f"{open_udharo_count} customer{'s' if open_udharo_count != 1 else ''} currently "
+                f"owe {format_npr(total_udharo_receivable)} in unpaid Udharo."
+                if open_udharo_count > 0
+                else "All customer Udharo balances are fully settled."
+            ),
+        ),
+        LoanFactorBreakdown(
+            key="transaction_history",
+            label="Verified Ledger Depth",
+            value_display=f"{total_transactions} transactions",
+            impact=tx_impact,
+            explanation=(
+                f"Gold tier requires at least {GOLD_MIN_TRANSACTIONS} confirmed transactions "
+                f"alongside a Record Hygiene Score of {GOLD_MIN_HYGIENE} or higher and positive profit."
+            ),
+        ),
+    ]
+
+    # Concrete improvement actions showing how to unlock more credit
+    improvement_actions: list[LoanImprovementAction] = []
+
+    if unresolved_discrepancy_alerts > 0 or flagged_transactions > 0:
+        credit_if_clean = _compute_eligible_credit(
+            total_revenue=total_revenue,
+            inventory_asset_value=inventory_asset_value,
+            hygiene_score=100,
+        )
+        unlock_npr = max(0, credit_if_clean - eligible_credit_npr)
+        flagged_labels = [
+            str(r["bill_number"] or r["vendor_or_customer"]) for r in flagged_rows[:2]
+        ]
+        bill_ref = f" ({', '.join(flagged_labels)})" if flagged_labels else ""
+        tier_upgrade_note = (
+            " to upgrade from Silver to Gold tier"
+            if tier == "Silver" and net_profit > 0 and total_transactions >= GOLD_MIN_TRANSACTIONS
+            else " to boost your Record Hygiene Score to 100"
+        )
+        improvement_actions.append(
+            LoanImprovementAction(
+                id="resolve-bill-discrepancy",
+                priority="high",
+                title=f"Resolve flagged supplier bill discrepancy{bill_ref}",
+                description=(
+                    f"Upload and confirm the corrected bill{bill_ref}{tier_upgrade_note} "
+                    f"and unlock an estimated {format_npr(unlock_npr)} in additional credit."
+                ),
+                estimated_credit_unlock_npr=unlock_npr,
+                suggested_prompt="Show me active bill discrepancy alerts so I can fix them",
+            )
+        )
+
+    if total_udharo_receivable > 0:
+        improvement_actions.append(
+            LoanImprovementAction(
+                id="collect-open-udharo",
+                priority="medium",
+                title=f"Collect {format_npr(total_udharo_receivable)} in open customer Udharo",
+                description=(
+                    f"Follow up with the {open_udharo_count} customer"
+                    f"{'s' if open_udharo_count != 1 else ''} carrying unpaid Udharo to strengthen "
+                    "factory cashflow before applying for credit."
+                ),
+                estimated_credit_unlock_npr=0,
+                suggested_prompt="Draft polite WhatsApp Udharo reminders for customers with unpaid balances",
+            )
+        )
+
+    if total_transactions < GOLD_MIN_TRANSACTIONS:
+        needed = GOLD_MIN_TRANSACTIONS - total_transactions
+        improvement_actions.append(
+            LoanImprovementAction(
+                id="build-ledger-history",
+                priority="high" if tier == "Bronze" else "medium",
+                title=f"Record {needed} more verified transaction{'s' if needed != 1 else ''}",
+                description=(
+                    f"Gold tier requires at least {GOLD_MIN_TRANSACTIONS} confirmed transactions. "
+                    f"Logging {needed} more verified sale or supplier bill record"
+                    f"{'s' if needed != 1 else ''} deepens your lender-ready ledger."
+                ),
+                estimated_credit_unlock_npr=0,
+                suggested_prompt="Show my current confirmed transactions",
+            )
+        )
+
+    if net_profit <= 0:
+        improvement_actions.append(
+            LoanImprovementAction(
+                id="improve-net-profit",
+                priority="high",
+                title="Bring factory net profit into positive territory",
+                description=(
+                    "Positive net profit is required for Gold tier eligibility. Review supplier "
+                    "unit costs and focus on high-margin inventory items."
+                ),
+                estimated_credit_unlock_npr=0,
+                suggested_prompt="Compare Nepal supplier prices to reduce restock costs",
+            )
+        )
+
+    if not improvement_actions:
+        remaining_headroom = max(0, MAX_ELIGIBLE_CREDIT_NPR - eligible_credit_npr)
+        improvement_actions.append(
+            LoanImprovementAction(
+                id="grow-verified-sales",
+                priority="low",
+                title="Maintain 100% clean records and grow verified sales",
+                description=(
+                    f"Your factory is already in Gold tier with a clean ledger. Recording more "
+                    f"verified sales and restocking fast movers can expand your eligible credit "
+                    f"up to the {format_npr(MAX_ELIGIBLE_CREDIT_NPR)} cap "
+                    f"({format_npr(remaining_headroom)} headroom remaining)."
+                ),
+                estimated_credit_unlock_npr=0,
+                suggested_prompt="What are my top-moving items in the Business Pulse?",
+            )
+        )
+
+    if unresolved_discrepancy_alerts > 0 or tier == "Bronze":
+        hud_state: HudState = "alert"
+    elif tier == "Gold":
+        hud_state = "success"
+    else:
+        hud_state = "idle"
+
+    upgrade_spoken = ""
+    if improvement_actions and improvement_actions[0].estimated_credit_unlock_npr > 0:
+        upgrade_spoken = (
+            f" Fixing your flagged bill can unlock an estimated "
+            f"{format_npr_spoken(improvement_actions[0].estimated_credit_unlock_npr)} more."
+        )
+
+    tts_text = sanitize_tts(
+        f"Your factory is currently in {tier} tier with a Record Hygiene Score of "
+        f"{hygiene_score} out of 100 and an estimated eligible credit of "
+        f"{format_npr_spoken(eligible_credit_npr)}. Net profit is "
+        f"{format_npr_spoken(net_profit)}.{upgrade_spoken}"
+    )
+
+    return LoanReadinessResponse(
+        total_revenue=total_revenue,
+        total_expenses=total_expenses,
+        net_profit=net_profit,
+        profit_margin=profit_margin,
+        inventory_asset_value=inventory_asset_value,
+        total_udharo_receivable=total_udharo_receivable,
+        total_transactions=total_transactions,
+        verified_or_corrected_transactions=verified_or_corrected,
+        flagged_transactions=flagged_transactions,
+        unresolved_discrepancy_alerts=unresolved_discrepancy_alerts,
+        record_hygiene_score=hygiene_score,
+        tier=tier,
+        eligible_credit_npr=eligible_credit_npr,
+        max_credit_cap_npr=MAX_ELIGIBLE_CREDIT_NPR,
+        factors=factors,
+        improvement_actions=improvement_actions,
+        hud_state=hud_state,
+        tts_text=tts_text,
+    )

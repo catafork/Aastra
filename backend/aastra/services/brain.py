@@ -23,6 +23,7 @@ from aastra.services.actions import stage_pending_action
 from aastra.services.ai_client import AIClient
 from aastra.services.alerts import get_active_alerts
 from aastra.services.customers import get_customers_space
+from aastra.services.finance import get_loan_readiness_report
 from aastra.services.inventory import get_inventory_space
 from aastra.services.suggestions import format_pulse_for_prompt, get_business_pulse
 from aastra.services.suppliers import research_nepal_suppliers
@@ -386,6 +387,22 @@ def handle_chat_turn(
             reply = f"{research.recommended_action} Options compared: {options_summary}."
             tts_text = research.tts_text
             hud_state = "idle" if reminder is None else "alert"
+
+    elif tool_name == "get_loan_readiness":
+        report = get_loan_readiness_report(db_path)
+        top_tip = (
+            f" Next step: {report.improvement_actions[0].description}"
+            if report.improvement_actions
+            else ""
+        )
+        reply = (
+            f"Your factory is in {report.tier} tier with a Record Hygiene Score of "
+            f"{report.record_hygiene_score}/100 and an eligible credit estimate of "
+            f"{format_npr(report.eligible_credit_npr)} (net profit {format_npr(report.net_profit)}, "
+            f"inventory asset value {format_npr(report.inventory_asset_value)}).{top_tip}"
+        )
+        tts_text = report.tts_text
+        hud_state = "alert" if reminder is not None else report.hud_state
 
     elif tool_name == "get_financial_summary":
         with db_session(db_path) as conn:

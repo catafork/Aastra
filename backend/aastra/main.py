@@ -18,6 +18,7 @@ from aastra.formatting import sanitize_tts
 from aastra.schemas import (
     ActionResolutionResponse,
     AlertsResponse,
+    AuditStatus,
     BillUploadResponse,
     BusinessPulseResponse,
     ChatRequest,
@@ -29,10 +30,13 @@ from aastra.schemas import (
     ErrorResponse,
     HealthResponse,
     InventorySpaceResponse,
+    LoanReadinessResponse,
     MessagesOutboxResponse,
     SeededCounts,
     StockSheetUploadResponse,
     SupplierResearchResponse,
+    TransactionsSpaceResponse,
+    TransactionType,
     UnifiedSearchResponse,
     VoiceRequest,
 )
@@ -42,6 +46,7 @@ from aastra.services.alerts import get_active_alerts
 from aastra.services.bills import process_bill_upload
 from aastra.services.brain import handle_chat_turn
 from aastra.services.customers import get_customer_detail, get_customers_space
+from aastra.services.finance import get_loan_readiness_report, get_transactions_space
 from aastra.services.inventory import get_inventory_space
 from aastra.services.messages import get_messages_outbox
 from aastra.services.search import search_all_spaces
@@ -299,6 +304,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ]
             )
         return research_nepal_suppliers(runtime_settings.resolved_db_path, item)
+
+    @app.get(
+        "/api/transactions",
+        response_model=TransactionsSpaceResponse,
+        tags=["Finance Space"],
+    )
+    def finance_transactions(
+        tx_type: TransactionType | None = None,
+        audit_status: AuditStatus | None = None,
+    ) -> TransactionsSpaceResponse:
+        """Return confirmed Finance Space transactions with NPR totals and audit status."""
+        return get_transactions_space(
+            runtime_settings.resolved_db_path,
+            tx_type=tx_type,
+            audit_status=audit_status,
+        )
+
+    @app.get(
+        "/api/finance/loan-readiness",
+        response_model=LoanReadinessResponse,
+        tags=["Finance Space"],
+    )
+    def finance_loan_readiness() -> LoanReadinessResponse:
+        """Compute the deterministic NPR Loan-Readiness Report, tier, and credit estimate."""
+        return get_loan_readiness_report(runtime_settings.resolved_db_path)
 
     return app
 
