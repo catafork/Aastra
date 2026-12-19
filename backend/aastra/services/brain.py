@@ -356,7 +356,7 @@ def handle_chat_turn(
         if not live_pulse.suggestions:
             reply = "Your factory Business Pulse is clear right now with no urgent items."
             tts_text = live_pulse.tts_text
-            hud_state = "idle"
+            hud_state = "alert" if reminder is not None else "idle"
         else:
             top_items = "; ".join(
                 f"{card.title} ({card.description})" for card in live_pulse.suggestions[:4]
@@ -366,7 +366,9 @@ def handle_chat_turn(
                 f"high-priority actions): {top_items}"
             )
             tts_text = live_pulse.tts_text
-            hud_state = live_pulse.hud_state
+            hud_state = (
+                "alert" if (reminder is not None or live_pulse.hud_state == "alert") else "idle"
+            )
 
     elif tool_name == "research_supplier_prices":
         item_query = str(args.get("item") or args.get("item_name") or "").strip()

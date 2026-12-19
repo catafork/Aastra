@@ -559,7 +559,8 @@ def research_nepal_suppliers(db_path: Path, item_query: str) -> SupplierResearch
                 now_iso,
             ),
         )
-        assert cursor.lastrowid is not None
+        if cursor.lastrowid is None:
+            raise RuntimeError("Failed to persist research log.")
         research_log_id = int(cursor.lastrowid)
 
     matched_summary = (

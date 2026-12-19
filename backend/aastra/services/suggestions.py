@@ -159,7 +159,7 @@ def get_business_pulse(db_path: Path) -> BusinessPulseResponse:
                 f"Flagged bill {bill_label} from {vendor} totaling {format_npr(amount)}. "
                 f"{str(tx['audit_notes'] or '').strip()}"
             ).strip(),
-            recommended_action="Upload the corrected paper Bill to verify math and clear the flag.",
+            recommended_action="Upload the corrected paper Bill to verify math and resolve this discrepancy Alert.",
             suggested_prompt="Show me active bill discrepancy alerts",
             metrics={
                 "transaction_id": int(tx["id"]),
@@ -263,10 +263,10 @@ def get_business_pulse(db_path: Path) -> BusinessPulseResponse:
             raw_name = str(entry.get("name", "")).strip()
             if not raw_name:
                 continue
-            qty = float(entry.get("quantity", 0.0))
-            line_total = float(entry.get("total", 0.0))
+            qty = float(entry.get("quantity") or 0.0)
+            line_total = float(entry.get("total") or 0.0)
             if line_total <= 0 and qty > 0:
-                line_total = round(qty * float(entry.get("unit_price", 0.0)), 2)
+                line_total = round(qty * float(entry.get("unit_price") or 0.0), 2)
             key = raw_name.lower()
             bucket = sales_agg.setdefault(
                 key,
