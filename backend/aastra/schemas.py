@@ -367,3 +367,118 @@ class MessagesOutboxResponse(SpokenResponse):
 
     summary: MessagesOutboxSummary
     messages: list[MessageResponse]
+
+
+BillAuditIssueType = Literal[
+    "missing_field",
+    "invalid_value",
+    "line_math_error",
+    "subtotal_mismatch",
+    "total_mismatch",
+    "duplicate_bill",
+    "resolves_flagged_bill",
+]
+DuplicateMatchType = Literal["vendor_and_bill_number", "vendor_date_and_total"]
+
+
+class ExtractedBillLineItem(BaseModel):
+    """Raw line item extracted by Stage 1 Vision model before deterministic audit."""
+
+    name: str = ""
+    quantity: float = 0.0
+    unit_price: float = 0.0
+    printed_line_total: float | None = None
+
+
+class ExtractedBillData(BaseModel):
+    """Raw structured bill fields extracted by Stage 1 Vision model."""
+
+    vendor_name: str | None = None
+    bill_number: str | None = None
+    bill_date: str | None = None
+    line_items: list[ExtractedBillLineItem] = Field(default_factory=list)
+    printed_subtotal: float | None = None
+    tax: float = 0.0
+    printed_total: float | None = None
+
+
+class AuditedBillLineItem(BaseModel):
+    """Line item after deterministic Python math verification."""
+
+    line_number: int
+    name: str
+    quantity: float
+    unit_price: float
+    printed_line_total: float | None = None
+    computed_total: float
+    has_math_error: bool
+    math_difference: float = 0.0
+
+
+class BillAuditIssue(BaseModel):
+    """Single human-readable audit finding on a paper Bill."""
+
+    issue_type: BillAuditIssueType
+    severity: AlertSeverity
+    message: str
+
+
+class BillAuditReport(BaseModel):
+    """Deterministic Python math, missing-field, and duplicate audit report."""
+
+    has_errors: bool
+    missing_fields: list[str]
+    audited_line_items: list[AuditedBillLineItem]
+    computed_subtotal: float
+    printed_subtotal: float | None = None
+    tax: float
+    computed_total: float
+    printed_total: float | None = None
+    total_difference: float
+    is_duplicate: bool
+    duplicate_match_type: DuplicateMatchType | None = None
+    duplicate_transaction_id: int | None = None
+    resolves_flagged_transaction_id: int | None = None
+    issues: list[BillAuditIssue]
+
+
+class SmartSplitMatchedItem(BaseModel):
+    """Matched Inventory Item previewing exact before/after stock increments."""
+
+    inventory_id: int
+    sku: str
+    inventory_name: str
+    bill_item_name: str
+    quantity_to_add: float
+    unit: str
+    quantity_before: float
+    quantity_after: float
+    unit_price: float
+    computed_total: float
+
+
+class SmartSplitUnmatchedItem(BaseModel):
+    """Physical item on the Bill not found in Inventory Items (never auto-created)."""
+
+    name: str
+    quantity: float
+    unit_price: float
+    computed_total: float
+    reason: str
+
+
+class SmartSplitPreview(BaseModel):
+    """Smart Split breakdown separating matched Inventory Items from unmatched physical items."""
+
+    matched_items: list[SmartSplitMatchedItem]
+    unmatched_items: list[SmartSplitUnmatchedItem]
+
+
+class BillUploadResponse(SpokenResponse):
+    """Full 2-stage Paper Bill upload, deterministic audit, Smart Split, and Pending Action."""
+
+    filename: str
+    extracted: ExtractedBillData
+    audit: BillAuditReport
+    smart_split: SmartSplitPreview
+    pending_action: PendingActionResponse

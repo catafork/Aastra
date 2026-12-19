@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -17,6 +18,7 @@ from aastra.formatting import sanitize_tts
 from aastra.schemas import (
     ActionResolutionResponse,
     AlertsResponse,
+    BillUploadResponse,
     ChatRequest,
     ChatResponse,
     CustomerDetailResponse,
@@ -34,6 +36,7 @@ from aastra.schemas import (
 from aastra.seed import ensure_seeded_database, reset_and_seed_database
 from aastra.services.actions import cancel_pending_action, confirm_pending_action
 from aastra.services.alerts import get_active_alerts
+from aastra.services.bills import process_bill_upload
 from aastra.services.brain import handle_chat_turn
 from aastra.services.customers import get_customer_detail, get_customers_space
 from aastra.services.inventory import get_inventory_space
@@ -229,6 +232,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def messages_outbox() -> MessagesOutboxResponse:
         """Return drafted and sent WhatsApp, Email, and local messages."""
         return get_messages_outbox(runtime_settings.resolved_db_path)
+
+    @app.post("/api/bills/upload", response_model=BillUploadResponse, tags=["Suppliers Space"])
+    async def upload_paper_bill(
+        file: Annotated[UploadFile, File(...)],
+    ) -> BillUploadResponse:
+        """Scan a paper supplier Bill, audit math & duplicates, apply Smart Split, and stage approval."""
+        file_bytes = await file.read()
+        return process_bill_upload(
+            runtime_settings.resolved_db_path,
+            runtime_settings,
+            file_bytes=file_bytes,
+            filename=file.filename or "bill.png",
+            content_type=file.content_type or "",
+        )
 
     return app
 

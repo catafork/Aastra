@@ -411,6 +411,178 @@ def _execute_send_message(conn: sqlite3.Connection, payload: dict[str, Any]) -> 
     return f"Confirmed. Sent your {channel} message to {recipient_name} and logged it in the outbox."
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _execute_record_bill(
+    conn: sqlite3.Connection, payload: dict[str, Any], now_iso: str
+) -> str:
+    vendor_name = str(payload.get("vendor_name") or "Unknown Vendor").strip()
+    raw_bill_number = payload.get("bill_number")
+    bill_number = str(raw_bill_number).strip() if raw_bill_number else None
+    raw_bill_date = payload.get("bill_date")
+    bill_date = str(raw_bill_date).strip() if raw_bill_date else now_iso[:10]
+
+    items = payload.get("items")
+    items_list = items if isinstance(items, list) else []
+    items_json = json.dumps(items_list)
+
+    subtotal = round(float(payload.get("subtotal", 0.0)), 2)
+    tax = round(float(payload.get("tax", 0.0)), 2)
+    total_amount = round(float(payload.get("total_amount", 0.0)), 2)
+    if total_amount < 0:
+        raise HTTPException(status_code=409, detail="Bill total cannot be negative.")
+
+    bill_image_path = (
+        str(payload["bill_image_path"]) if payload.get("bill_image_path") else None
+    )
+    had_discrepancies = bool(payload.get("had_discrepancies", False))
+    audit_notes = str(payload.get("audit_notes") or "Paper bill confirmed.").strip()
+    resolves_flagged_id = payload.get("resolves_flagged_transaction_id")
+    audit_status = "corrected" if (had_discrepancies or resolves_flagged_id is not None) else "verified"
+
+    updated_flagged = False
+    if resolves_flagged_id is not None:
+        flagged_row = conn.execute(
+            "SELECT id, bill_number, bill_date FROM transactions WHERE id = ? AND audit_status = 'flagged'",
+            (int(resolves_flagged_id),),
+        ).fetchone()
+        if flagged_row is None:
+            raise HTTPException(
+                status_code=409,
+                detail="This flagged bill has already been resolved.",
+            )
+        conn.execute(
+            """
+            UPDATE transactions
+            SET vendor_or_customer = ?,
+                paid_amount = ?,
+                items_json = ?,
+                subtotal = ?,
+                tax = ?,
+                total_amount = ?,
+                bill_number = COALESCE(?, bill_number),
+                bill_date = COALESCE(?, bill_date),
+                bill_image_path = COALESCE(?, bill_image_path),
+                audit_status = 'corrected',
+                audit_notes = ?
+            WHERE id = ?
+            """,
+            (
+                vendor_name,
+                total_amount,
+                items_json,
+                subtotal,
+                tax,
+                total_amount,
+                bill_number,
+                bill_date,
+                bill_image_path,
+                audit_notes,
+                int(flagged_row["id"]),
+            ),
+        )
+        updated_flagged = True
+
+    if not updated_flagged:
+        conn.execute(
+            """
+            INSERT INTO transactions (
+                type, vendor_or_customer, customer_id, payment_status,
+                paid_amount, udharo_amount, items_json, subtotal, tax,
+                total_amount, bill_number, bill_date, bill_image_path,
+                audit_status, audit_notes, created_at
+            ) VALUES (
+                'purchase', ?, NULL, 'paid', ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
+            """,
+            (
+                vendor_name,
+                total_amount,
+                items_json,
+                subtotal,
+                tax,
+                total_amount,
+                bill_number,
+                bill_date,
+                bill_image_path,
+                audit_status,
+                audit_notes,
+                now_iso,
+            ),
+        )
+
+    # Apply Smart Split matched stock increments (never auto-create unmatched SKUs).
+    matched_updates = payload.get("matched_stock_updates")
+    updated_sku_count = 0
+    if isinstance(matched_updates, list):
+        for upd in matched_updates:
+            if not isinstance(upd, dict):
+                continue
+            inv_id = int(upd["inventory_id"])
+            delta = round(float(upd.get("delta", 0.0)), 2)
+            if delta <= 0:
+                continue
+            inv_row = conn.execute(
+                "SELECT id, quantity FROM inventory WHERE id = ?",
+                (inv_id,),
+            ).fetchone()
+            if inv_row is None:
+                continue
+            new_qty = round(float(inv_row["quantity"]) + delta, 2)
+            conn.execute(
+                "UPDATE inventory SET quantity = ?, updated_at = ? WHERE id = ?",
+                (new_qty, now_iso, inv_id),
+            )
+            updated_sku_count += 1
+
+    # Resolve related bill_discrepancy alerts.
+    resolved_alerts = 0
+    if bill_number:
+        escaped_bill = _escape_like(bill_number)
+        cur = conn.execute(
+            """
+            UPDATE alerts
+            SET is_resolved = 1
+            WHERE alert_type = 'bill_discrepancy'
+              AND is_resolved = 0
+              AND LOWER(message) LIKE LOWER(?) ESCAPE '\\'
+            """,
+            (f"%{escaped_bill}%",),
+        )
+        resolved_alerts += cur.rowcount
+
+    if updated_flagged and resolved_alerts == 0 and vendor_name:
+        escaped_vendor = _escape_like(vendor_name)
+        cur = conn.execute(
+            """
+            UPDATE alerts
+            SET is_resolved = 1
+            WHERE alert_type = 'bill_discrepancy'
+              AND is_resolved = 0
+              AND LOWER(message) LIKE LOWER(?) ESCAPE '\\'
+            """,
+            (f"%{escaped_vendor}%",),
+        )
+        resolved_alerts += cur.rowcount
+
+    parts = [
+        f"Confirmed. Saved {audit_status} bill from {vendor_name} for {format_npr_spoken(total_amount)}"
+    ]
+    if updated_sku_count > 0:
+        parts.append(
+            f"and updated stock for {updated_sku_count} inventory "
+            f"item{'s' if updated_sku_count != 1 else ''}"
+        )
+    if resolved_alerts > 0:
+        parts.append(
+            f"while resolving {resolved_alerts} bill discrepancy "
+            f"alert{'s' if resolved_alerts != 1 else ''}"
+        )
+    return " ".join(parts) + "."
+
+
 def confirm_pending_action(db_path: Path, action_id: int) -> ActionResolutionResponse:
     """Execute a staged Pending Action atomically in 1 click and return fresh state."""
     now_iso = _utc_now_iso()
@@ -445,6 +617,8 @@ def confirm_pending_action(db_path: Path, action_id: int) -> ActionResolutionRes
             spoken = _execute_update_stock(conn, payload, now_iso)
         elif action_type == "send_message":
             spoken = _execute_send_message(conn, payload)
+        elif action_type == "record_bill":
+            spoken = _execute_record_bill(conn, payload, now_iso)
         else:
             raise HTTPException(
                 status_code=409,

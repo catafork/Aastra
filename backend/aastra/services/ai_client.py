@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import urllib.error
@@ -9,8 +10,11 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
+from fastapi import HTTPException
+
 from aastra.config import Settings
 from aastra.formatting import format_npr
+from aastra.schemas import ExtractedBillData, ExtractedBillLineItem
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -485,3 +489,288 @@ class AIClient:
             tool_name=None,
             direct_reply=content or "How can I help with your factory operations today?",
         )
+
+    def extract_bill(
+        self,
+        *,
+        file_bytes: bytes,
+        filename: str,
+        content_type: str,
+    ) -> ExtractedBillData:
+        """Stage 1 Vision extraction: extract structured paper Bill fields."""
+        if self._settings.llm_provider == "mock":
+            return _mock_extract_bill(file_bytes=file_bytes, filename=filename)
+        return self._call_vision_extract_bill(
+            file_bytes=file_bytes,
+            content_type=content_type,
+        )
+
+    def _call_vision_extract_bill(
+        self,
+        *,
+        file_bytes: bytes,
+        content_type: str,
+    ) -> ExtractedBillData:
+        """Call the configured OpenAI-compatible Vision model to extract Bill JSON."""
+        base_url = self._settings.llm_base_url.rstrip("/")
+        url = f"{base_url}/chat/completions"
+
+        mime = content_type if content_type.startswith("image/") else "image/png"
+        encoded = base64.b64encode(file_bytes).decode("ascii")
+        data_url = f"data:{mime};base64,{encoded}"
+
+        prompt = (
+            "Extract all fields from this Nepal supplier paper bill image and return ONLY "
+            "a single valid JSON object with keys: vendor_name (string or null), "
+            "bill_number (string or null), bill_date (YYYY-MM-DD string or null), "
+            "line_items (array of objects with name, quantity, unit_price, printed_line_total), "
+            "printed_subtotal (number or null), tax (number, default 0), "
+            "printed_total (number or null). Do not recalculate math; report numbers exactly "
+            "as printed on the paper bill."
+        )
+
+        request_body = {
+            "model": self._settings.vision_model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            ],
+            "temperature": 0.0,
+        }
+
+        headers = {"Content-Type": "application/json"}
+        if self._settings.llm_api_key:
+            headers["Authorization"] = f"Bearer {self._settings.llm_api_key}"
+
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(request_body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                raw_data = resp.read().decode("utf-8")
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f"Could not reach the configured {self._settings.llm_provider} Vision model "
+                    "to scan this bill."
+                ),
+            ) from exc
+
+        try:
+            payload = json.loads(raw_data)
+            content = str(payload["choices"][0]["message"]["content"] or "").strip()
+        except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="The Vision model returned an unreadable response for this bill.",
+            ) from exc
+
+        return _parse_extracted_bill_json(content)
+
+
+def _to_optional_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    return cleaned if cleaned else None
+
+
+def _parse_extracted_bill_dict(parsed: dict[str, Any]) -> ExtractedBillData:
+    raw_items = parsed.get("line_items")
+    line_items: list[ExtractedBillLineItem] = []
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            qty = _to_optional_float(entry.get("quantity"))
+            unit_price = _to_optional_float(entry.get("unit_price"))
+            printed_line_total = _to_optional_float(
+                entry.get("printed_line_total")
+                if "printed_line_total" in entry
+                else entry.get("line_total", entry.get("total"))
+            )
+            line_items.append(
+                ExtractedBillLineItem(
+                    name=str(entry.get("name") or "").strip(),
+                    quantity=qty if qty is not None else 0.0,
+                    unit_price=unit_price if unit_price is not None else 0.0,
+                    printed_line_total=printed_line_total,
+                )
+            )
+
+    tax_val = _to_optional_float(parsed.get("tax"))
+    return ExtractedBillData(
+        vendor_name=_to_optional_str(parsed.get("vendor_name")),
+        bill_number=_to_optional_str(parsed.get("bill_number")),
+        bill_date=_to_optional_str(parsed.get("bill_date")),
+        line_items=line_items,
+        printed_subtotal=_to_optional_float(
+            parsed.get("printed_subtotal")
+            if "printed_subtotal" in parsed
+            else parsed.get("subtotal")
+        ),
+        tax=tax_val if tax_val is not None else 0.0,
+        printed_total=_to_optional_float(
+            parsed.get("printed_total")
+            if "printed_total" in parsed
+            else parsed.get("total_amount", parsed.get("total"))
+        ),
+    )
+
+
+def _parse_extracted_bill_json(content: str) -> ExtractedBillData:
+    stripped = content.strip()
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", stripped, flags=re.DOTALL)
+    candidate = fence_match.group(1) if fence_match else stripped
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="The Vision model did not return valid JSON for the uploaded bill.",
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(
+            status_code=502,
+            detail="The Vision model returned an unexpected bill structure.",
+        )
+    return _parse_extracted_bill_dict(parsed)
+
+
+def _mock_extract_bill(*, file_bytes: bytes, filename: str) -> ExtractedBillData:
+    """Deterministic zero-key Vision extraction for tests and offline demos."""
+    # Allow tests or demos to supply an explicit JSON bill payload in mock mode.
+    stripped_bytes = file_bytes.lstrip()
+    if stripped_bytes.startswith(b"{"):
+        try:
+            parsed = json.loads(stripped_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed = None
+        if isinstance(parsed, dict) and (
+            "vendor_name" in parsed or "line_items" in parsed or "printed_total" in parsed
+        ):
+            return _parse_extracted_bill_dict(parsed)
+
+    lowered = filename.lower()
+
+    if "duplicate_no_num" in lowered:
+        return ExtractedBillData(
+            vendor_name="CG Foods Wholesale Hub",
+            bill_number=None,
+            bill_date="2026-12-08",
+            line_items=[
+                ExtractedBillLineItem(
+                    name="Wai Wai Chicken Noodles Carton",
+                    quantity=20.0,
+                    unit_price=520.0,
+                    printed_line_total=10400.0,
+                )
+            ],
+            printed_subtotal=10400.0,
+            tax=0.0,
+            printed_total=10400.0,
+        )
+
+    if "duplicate" in lowered:
+        return ExtractedBillData(
+            vendor_name="CG Foods Wholesale Hub",
+            bill_number="BILL-CG-2026-019",
+            bill_date="2026-12-08",
+            line_items=[
+                ExtractedBillLineItem(
+                    name="Wai Wai Chicken Noodles Carton",
+                    quantity=20.0,
+                    unit_price=520.0,
+                    printed_line_total=10400.0,
+                )
+            ],
+            printed_subtotal=10400.0,
+            tax=0.0,
+            printed_total=10400.0,
+        )
+
+    if "missing" in lowered:
+        return ExtractedBillData(
+            vendor_name=None,
+            bill_number=None,
+            bill_date=None,
+            line_items=[
+                ExtractedBillLineItem(
+                    name="Frooti Mango Pack",
+                    quantity=10.0,
+                    unit_price=95.0,
+                    printed_line_total=950.0,
+                )
+            ],
+            printed_subtotal=950.0,
+            tax=0.0,
+            printed_total=950.0,
+        )
+
+    if "clean" in lowered:
+        return ExtractedBillData(
+            vendor_name="Himalayan Beverage Distributors",
+            bill_number="BILL-HBD-2026-099",
+            bill_date="2026-12-16",
+            line_items=[
+                ExtractedBillLineItem(
+                    name="Frooti Mango Pack",
+                    quantity=20.0,
+                    unit_price=95.0,
+                    printed_line_total=1900.0,
+                )
+            ],
+            printed_subtotal=1900.0,
+            tax=0.0,
+            printed_total=1900.0,
+        )
+
+    # Default realistic Nepal supplier bill matching the seeded flagged bill BILL-HBD-2026-041,
+    # featuring an intentional line math error, grand total mismatch, and Smart Split items.
+    return ExtractedBillData(
+        vendor_name="Himalayan Beverage Distributors",
+        bill_number="BILL-HBD-2026-041",
+        bill_date="2026-12-14",
+        line_items=[
+            ExtractedBillLineItem(
+                name="Frooti Mango Pack",
+                quantity=10.0,
+                unit_price=95.0,
+                printed_line_total=1050.0,  # Intentional error: 10 * 95 = 950
+            ),
+            ExtractedBillLineItem(
+                name="Real Apple Juice 1L",
+                quantity=5.0,
+                unit_price=210.0,
+                printed_line_total=1050.0,
+            ),
+            ExtractedBillLineItem(
+                name="Plastic Delivery Crate Deposit",
+                quantity=2.0,
+                unit_price=250.0,
+                printed_line_total=500.0,
+            ),
+        ],
+        printed_subtotal=2600.0,
+        tax=0.0,
+        printed_total=2750.0,  # Intentional error: computed 2500 vs printed 2750
+    )
