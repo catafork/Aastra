@@ -30,6 +30,7 @@ from aastra.schemas import (
     InventorySpaceResponse,
     MessagesOutboxResponse,
     SeededCounts,
+    StockSheetUploadResponse,
     UnifiedSearchResponse,
     VoiceRequest,
 )
@@ -42,6 +43,7 @@ from aastra.services.customers import get_customer_detail, get_customers_space
 from aastra.services.inventory import get_inventory_space
 from aastra.services.messages import get_messages_outbox
 from aastra.services.search import search_all_spaces
+from aastra.services.stock_sheets import process_stock_sheet_upload
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -245,6 +247,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             file_bytes=file_bytes,
             filename=file.filename or "bill.png",
             content_type=file.content_type or "",
+        )
+
+    @app.post(
+        "/api/inventory/upload-sheet",
+        response_model=StockSheetUploadResponse,
+        tags=["Inventory Space"],
+    )
+    async def upload_stock_sheet(
+        file: Annotated[UploadFile, File(...)],
+    ) -> StockSheetUploadResponse:
+        """Clean and audit a messy .csv or .xlsx Stock Sheet and stage a bulk Pending Action."""
+        file_bytes = await file.read()
+        return process_stock_sheet_upload(
+            runtime_settings.resolved_db_path,
+            file_bytes=file_bytes,
+            filename=file.filename or "stock_sheet.csv",
         )
 
     return app

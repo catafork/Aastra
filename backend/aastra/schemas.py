@@ -482,3 +482,91 @@ class BillUploadResponse(SpokenResponse):
     audit: BillAuditReport
     smart_split: SmartSplitPreview
     pending_action: PendingActionResponse
+
+
+StockSheetFileType = Literal["csv", "xlsx"]
+StockSheetIssueType = Literal[
+    "missing_name",
+    "missing_quantity",
+    "invalid_quantity",
+    "negative_quantity",
+    "invalid_price",
+    "negative_price",
+    "invalid_threshold",
+    "sku_name_mismatch",
+    "duplicate_row",
+]
+
+
+class StockSheetFlaggedRow(BaseModel):
+    """Single broken or duplicate row excluded from the staged bulk stock update."""
+
+    row_number: int
+    raw_name: str | None = None
+    raw_sku: str | None = None
+    issue_types: list[StockSheetIssueType]
+    reasons: list[str]
+    raw_row: dict[str, str]
+
+
+class StockSheetUpdatePreview(BaseModel):
+    """Preview of an existing Inventory Item update from a cleaned Stock Sheet."""
+
+    row_number: int
+    action: Literal["UPDATE"] = "UPDATE"
+    inventory_id: int
+    sku: str
+    name: str
+    category: str
+    unit: str
+    quantity_before: float
+    quantity_after: float
+    quantity_delta: float
+    reorder_threshold: float
+    unit_cost_before: float
+    unit_cost_after: float
+    selling_price_before: float
+    selling_price_after: float
+    supplier_name: str
+    supplier_contact: str
+
+
+class StockSheetNewItemPreview(BaseModel):
+    """Preview of a brand-new Inventory Item to be created from a cleaned Stock Sheet."""
+
+    row_number: int
+    action: Literal["NEW_ITEM"] = "NEW_ITEM"
+    sku: str
+    name: str
+    category: str
+    quantity: float
+    unit: str
+    reorder_threshold: float
+    unit_cost: float
+    selling_price: float
+    supplier_name: str
+    supplier_contact: str
+
+
+class StockSheetSummary(BaseModel):
+    """Row-level counts from cleaning and auditing an uploaded Stock Sheet."""
+
+    total_data_rows: int
+    blank_rows_skipped: int
+    valid_rows: int
+    update_count: int
+    new_item_count: int
+    flagged_count: int
+
+
+class StockSheetUploadResponse(SpokenResponse):
+    """Cleaned Stock Sheet audit report, UPDATE/NEW_ITEM previews, and staged Pending Action."""
+
+    filename: str
+    file_type: StockSheetFileType
+    detected_headers: dict[str, str]
+    summary: StockSheetSummary
+    updates: list[StockSheetUpdatePreview]
+    new_items: list[StockSheetNewItemPreview]
+    flagged_rows: list[StockSheetFlaggedRow]
+    pending_action: PendingActionResponse | None = None

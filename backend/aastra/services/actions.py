@@ -393,6 +393,156 @@ def _execute_update_stock(
     )
 
 
+def _execute_bulk_update_stock(
+    conn: sqlite3.Connection, payload: dict[str, Any], now_iso: str
+) -> str:
+    updates = payload.get("updates")
+    new_items = payload.get("new_items")
+    updates_list = updates if isinstance(updates, list) else []
+    new_items_list = new_items if isinstance(new_items, list) else []
+
+    if not updates_list and not new_items_list:
+        raise HTTPException(
+            status_code=409,
+            detail="Bulk stock update contains no valid inventory changes to apply.",
+        )
+
+    updated_count = 0
+    for upd in updates_list:
+        if not isinstance(upd, dict):
+            raise HTTPException(status_code=409, detail="Invalid bulk stock update entry.")
+        inv_id = int(upd["inventory_id"])
+        inv_row = conn.execute("SELECT id, name FROM inventory WHERE id = ?", (inv_id,)).fetchone()
+        if inv_row is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Inventory item '{upd.get('name', inv_id)}' no longer exists.",
+            )
+
+        qty_after = round(float(upd["quantity_after"]), 2)
+        unit_cost = round(float(upd["unit_cost_after"]), 2)
+        selling_price = round(float(upd["selling_price_after"]), 2)
+        reorder_threshold = round(float(upd["reorder_threshold"]), 2)
+        if qty_after < 0 or unit_cost < 0 or selling_price < 0 or reorder_threshold < 0:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Invalid negative quantity, price, or threshold for '{inv_row['name']}'.",
+            )
+
+        conn.execute(
+            """
+            UPDATE inventory
+            SET category = ?,
+                quantity = ?,
+                unit = ?,
+                reorder_threshold = ?,
+                unit_cost = ?,
+                selling_price = ?,
+                supplier_name = ?,
+                supplier_contact = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                str(upd["category"]),
+                qty_after,
+                str(upd["unit"]),
+                reorder_threshold,
+                unit_cost,
+                selling_price,
+                str(upd["supplier_name"]),
+                str(upd["supplier_contact"]),
+                now_iso,
+                inv_id,
+            ),
+        )
+        updated_count += 1
+
+    created_count = 0
+    for new_item in new_items_list:
+        if not isinstance(new_item, dict):
+            raise HTTPException(status_code=409, detail="Invalid new inventory item entry.")
+        sku = str(new_item["sku"]).strip()
+        name = str(new_item["name"]).strip()
+        qty = round(float(new_item["quantity"]), 2)
+        unit_cost = round(float(new_item["unit_cost"]), 2)
+        selling_price = round(float(new_item["selling_price"]), 2)
+        reorder_threshold = round(float(new_item["reorder_threshold"]), 2)
+        if not sku or not name:
+            raise HTTPException(
+                status_code=409,
+                detail="New inventory item is missing a valid SKU or name.",
+            )
+        if qty < 0 or unit_cost < 0 or selling_price < 0 or reorder_threshold < 0:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Invalid negative quantity, price, or threshold for new item '{name}'.",
+            )
+
+        existing_sku = conn.execute(
+            "SELECT id FROM inventory WHERE LOWER(sku) = LOWER(?)",
+            (sku,),
+        ).fetchone()
+        if existing_sku is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"SKU '{sku}' for new item '{name}' already exists in inventory. "
+                    "Please re-upload the stock sheet."
+                ),
+            )
+
+        existing_name = conn.execute(
+            "SELECT id FROM inventory WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))",
+            (name,),
+        ).fetchone()
+        if existing_name is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Inventory item '{name}' was already added since this sheet was staged. "
+                    "Please re-upload the stock sheet."
+                ),
+            )
+
+        conn.execute(
+            """
+            INSERT INTO inventory (
+                sku, name, category, quantity, unit, reorder_threshold,
+                unit_cost, selling_price, supplier_name, supplier_contact, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sku,
+                name,
+                str(new_item["category"]),
+                qty,
+                str(new_item["unit"]),
+                reorder_threshold,
+                unit_cost,
+                selling_price,
+                str(new_item["supplier_name"]),
+                str(new_item["supplier_contact"]),
+                now_iso,
+            ),
+        )
+        created_count += 1
+
+    parts: list[str] = ["Confirmed. Bulk stock import applied:"]
+    summary_bits: list[str] = []
+    if updated_count:
+        summary_bits.append(
+            f"updated {updated_count} existing inventory item{'s' if updated_count != 1 else ''}"
+        )
+    if created_count:
+        summary_bits.append(
+            f"added {created_count} new inventory item{'s' if created_count != 1 else ''}"
+        )
+    parts.append(" and ".join(summary_bits) + ".")
+    parts.append("Low stock alerts have been refreshed.")
+    return " ".join(parts)
+
+
 def _execute_send_message(conn: sqlite3.Connection, payload: dict[str, Any]) -> str:
     channel = cast(MessageChannel, str(payload["channel"]))
     recipient_name = str(payload["recipient_name"])
@@ -607,6 +757,8 @@ def confirm_pending_action(db_path: Path, action_id: int) -> ActionResolutionRes
             spoken = _execute_record_payment(conn, payload, now_iso)
         elif action_type == "update_stock":
             spoken = _execute_update_stock(conn, payload, now_iso)
+        elif action_type == "bulk_update_stock":
+            spoken = _execute_bulk_update_stock(conn, payload, now_iso)
         elif action_type == "send_message":
             spoken = _execute_send_message(conn, payload)
         elif action_type == "record_bill":
