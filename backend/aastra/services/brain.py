@@ -1,0 +1,604 @@
+"""AASTRA Brain: live SQLite context, automatic Udharo reminders, and 1-action staging."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, cast
+
+from aastra.config import Settings
+from aastra.db import db_session
+from aastra.formatting import format_npr, format_npr_spoken, format_qty, sanitize_tts
+from aastra.schemas import (
+    ChatResponse,
+    CustomerReminderResponse,
+    HudState,
+    MessageChannel,
+    PaymentStatus,
+    PendingActionResponse,
+)
+from aastra.services.actions import stage_pending_action
+from aastra.services.ai_client import AIClient
+from aastra.services.alerts import get_active_alerts
+from aastra.services.customers import get_customers_space
+from aastra.services.inventory import get_inventory_space
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _load_brain_context(db_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load compact live inventory and customer rows from SQLite."""
+    with db_session(db_path) as conn:
+        inv_rows = conn.execute(
+            """
+            SELECT id, sku, name, category, quantity, unit, reorder_threshold,
+                   unit_cost, selling_price, supplier_name, supplier_contact
+            FROM inventory
+            ORDER BY name ASC
+            """
+        ).fetchall()
+        cust_rows = conn.execute(
+            """
+            SELECT id, name, phone, address, udharo_balance, total_purchases, total_paid
+            FROM customers
+            ORDER BY udharo_balance DESC, name ASC
+            """
+        ).fetchall()
+
+    return ([dict(row) for row in inv_rows], [dict(row) for row in cust_rows])
+
+
+def _build_customer_reminder(
+    db_path: Path, message: str, customers: list[dict[str, Any]]
+) -> CustomerReminderResponse | None:
+    """Detect any mentioned customer with unpaid Udharo and build a grounded reminder."""
+    lowered = message.lower()
+    matched: dict[str, Any] | None = None
+    for cust in sorted(customers, key=lambda c: len(str(c["name"])), reverse=True):
+        name = str(cust["name"]).lower()
+        if name and name in lowered:
+            matched = cust
+            break
+        first_word = name.split()[0] if name.split() else ""
+        if len(first_word) >= 4 and re.search(rf"\b{re.escape(first_word)}\b", lowered):
+            matched = cust
+            break
+
+    if matched is None:
+        return None
+
+    udharo = round(float(matched["udharo_balance"]), 2)
+    if udharo <= 0:
+        return None
+
+    customer_id = int(matched["id"])
+    customer_name = str(matched["name"])
+
+    recent_items: list[str] = []
+    with db_session(db_path) as conn:
+        ledger_rows = conn.execute(
+            """
+            SELECT items_json
+            FROM customer_ledger
+            WHERE customer_id = ? AND entry_type IN ('sale_udharo', 'sale_partial')
+            ORDER BY created_at DESC, id DESC
+            LIMIT 3
+            """,
+            (customer_id,),
+        ).fetchall()
+
+    for row in ledger_rows:
+        try:
+            items = json.loads(str(row["items_json"]))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(items, list):
+            continue
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            item_name = str(entry.get("name", "")).strip()
+            qty = float(entry.get("quantity", 0.0))
+            if item_name:
+                recent_items.append(f"{format_qty(qty)} x {item_name}")
+
+    if recent_items:
+        items_phrase = ", ".join(recent_items[:3])
+        reminder_text = (
+            f"Reminder: {customer_name} has an unpaid Udharo balance of "
+            f"{format_npr_spoken(udharo)} (including {items_phrase})."
+        )
+    else:
+        reminder_text = (
+            f"Reminder: {customer_name} has an unpaid Udharo balance of "
+            f"{format_npr_spoken(udharo)}."
+        )
+
+    return CustomerReminderResponse(
+        customer_id=customer_id,
+        customer_name=customer_name,
+        udharo_balance=udharo,
+        recent_unpaid_items=recent_items,
+        reminder_text=sanitize_tts(reminder_text),
+    )
+
+
+def _build_system_prompt(
+    inventory_items: list[dict[str, Any]],
+    customers: list[dict[str, Any]],
+    reminder: CustomerReminderResponse | None,
+) -> str:
+    low_stock = [
+        f"{item['name']} ({format_qty(float(item['quantity']))}/{format_qty(float(item['reorder_threshold']))} {item['unit']})"
+        for item in inventory_items
+        if float(item["quantity"]) <= float(item["reorder_threshold"])
+    ]
+    open_udharo = [
+        f"{c['name']}: {format_npr(float(c['udharo_balance']))}"
+        for c in customers
+        if float(c["udharo_balance"]) > 0
+    ]
+    lines = [
+        "You are AASTRA, the AI operations assistant for a Nepal inventory factory operating in NPR.",
+        "Use read-only tools immediately to answer questions from live SQLite data.",
+        "For any state-changing action (sale, payment, stock change, message), call exactly one mutating tool so it is staged for 1-click user confirmation.",
+        "If tool calling is unavailable, respond with a single JSON object: {\"tool\": \"...\", \"arguments\": {...}}.",
+        f"Low-stock items: {', '.join(low_stock) if low_stock else 'None'}.",
+        f"Open Udharo balances: {', '.join(open_udharo) if open_udharo else 'None'}.",
+    ]
+    if reminder is not None:
+        lines.append(f"Mentioned customer alert: {reminder.reminder_text}")
+    return "\n".join(lines)
+
+
+def _find_inventory_by_name(
+    inventory_items: list[dict[str, Any]], item_name: str
+) -> dict[str, Any] | None:
+    lowered = item_name.strip().lower()
+    if not lowered:
+        return None
+    for item in inventory_items:
+        if str(item["name"]).lower() == lowered or str(item["sku"]).lower() == lowered:
+            return item
+    for item in inventory_items:
+        if lowered in str(item["name"]).lower() or str(item["name"]).lower() in lowered:
+            return item
+    tokens = [tok for tok in re.findall(r"[a-z0-9]+", lowered) if len(tok) >= 3]
+    for item in inventory_items:
+        name_l = str(item["name"]).lower()
+        if tokens and any(tok in name_l for tok in tokens):
+            return item
+    return None
+
+
+def _safe_float(value: object) -> float | None:
+    """Parse a numeric tool argument safely, returning None on invalid input."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _find_customer_by_name(
+    customers: list[dict[str, Any]], customer_name: str, *, exact_only: bool = False
+) -> dict[str, Any] | None:
+    lowered = customer_name.strip().lower()
+    if not lowered:
+        return None
+    for cust in customers:
+        if str(cust["name"]).lower() == lowered:
+            return cust
+    if exact_only:
+        return None
+    for cust in customers:
+        if lowered in str(cust["name"]).lower():
+            return cust
+    return None
+
+
+def _record_chat_history(
+    db_path: Path,
+    *,
+    session_id: str,
+    user_message: str,
+    assistant_reply: str,
+    metadata: dict[str, Any],
+) -> None:
+    now_iso = _utc_now_iso()
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO chat_history (session_id, role, content, metadata_json, created_at)
+            VALUES (?, 'user', ?, '{}', ?)
+            """,
+            (session_id, user_message, now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO chat_history (session_id, role, content, metadata_json, created_at)
+            VALUES (?, 'assistant', ?, ?, ?)
+            """,
+            (session_id, assistant_reply, json.dumps(metadata), now_iso),
+        )
+
+
+def handle_chat_turn(
+    db_path: Path,
+    settings: Settings,
+    *,
+    message: str,
+    session_id: str = "default",
+) -> ChatResponse:
+    """Process one user message through live SQLite context, AI brain, and confirmation gate."""
+    cleaned_message = message.strip()
+    inventory_items, customers = _load_brain_context(db_path)
+    reminder = _build_customer_reminder(db_path, cleaned_message, customers)
+    system_context = _build_system_prompt(inventory_items, customers, reminder)
+
+    client = AIClient(settings)
+    decision = client.decide(
+        cleaned_message,
+        inventory_items=inventory_items,
+        customers=customers,
+        system_context=system_context,
+    )
+
+    pending_action: PendingActionResponse | None = None
+    hud_state: HudState = "alert" if reminder is not None else "idle"
+    reply = ""
+    tts_text = ""
+
+    tool_name = decision.tool_name
+    args = decision.arguments
+
+    if tool_name in ("get_inventory", "search_inventory"):
+        item_query = str(args.get("item_query") or args.get("query") or "").strip()
+        if item_query:
+            matched_item = _find_inventory_by_name(inventory_items, item_query)
+            if matched_item is not None:
+                qty = float(matched_item["quantity"])
+                threshold = float(matched_item["reorder_threshold"])
+                price = float(matched_item["selling_price"])
+                low_note = " This item is currently low on stock." if qty <= threshold else ""
+                reply = (
+                    f"You currently have {format_qty(qty)} {matched_item['unit']} of "
+                    f"{matched_item['name']} in stock (selling price {format_npr(price)}).{low_note}"
+                )
+                tts_text = (
+                    f"You have {format_qty(qty)} {matched_item['unit']} of {matched_item['name']} "
+                    f"in stock at {format_npr_spoken(price)} each.{low_note}"
+                )
+                if qty <= threshold:
+                    hud_state = "alert"
+            else:
+                reply = f"I could not find an inventory item matching {item_query}."
+                tts_text = reply
+        else:
+            inv = get_inventory_space(db_path)
+            reply = (
+                f"You have {inv.summary.total_items} inventory items across "
+                f"{inv.summary.total_categories} categories worth "
+                f"{format_npr(inv.summary.total_inventory_value_npr)}. "
+                f"{inv.summary.low_stock_count} items are low on stock."
+            )
+            tts_text = inv.tts_text
+            if inv.summary.low_stock_count > 0:
+                hud_state = "alert"
+
+    elif tool_name == "get_low_stock_alerts":
+        alerts_resp = get_active_alerts(db_path)
+        if alerts_resp.summary.total_active == 0:
+            reply = "All clear! You have no active alerts right now."
+            tts_text = alerts_resp.tts_text
+            hud_state = "idle"
+        else:
+            top_messages = "; ".join(a.message for a in alerts_resp.alerts[:4])
+            reply = f"You have {alerts_resp.summary.total_active} active alerts: {top_messages}"
+            tts_text = alerts_resp.tts_text
+            hud_state = "alert"
+
+    elif tool_name == "get_customer_space":
+        cust_query = str(args.get("customer_name", "")).strip()
+        matched_cust = _find_customer_by_name(customers, cust_query) if cust_query else None
+        if matched_cust is not None:
+            bal = float(matched_cust["udharo_balance"])
+            total_purchases = float(matched_cust["total_purchases"])
+            if bal > 0:
+                items_clause = ""
+                if reminder is not None and reminder.recent_unpaid_items:
+                    items_clause = f" for {', '.join(reminder.recent_unpaid_items[:3])}"
+                reply = (
+                    f"{matched_cust['name']} currently owes {format_npr(bal)} in Udharo"
+                    f"{items_clause} (total purchases {format_npr(total_purchases)})."
+                )
+                tts_text = (
+                    f"{matched_cust['name']} owes {format_npr_spoken(bal)} in Udharo"
+                    f"{items_clause}, with total purchases of {format_npr_spoken(total_purchases)}."
+                )
+                hud_state = "alert"
+            else:
+                reply = (
+                    f"{matched_cust['name']} has no unpaid Udharo. "
+                    f"Total purchases are {format_npr(total_purchases)}."
+                )
+                tts_text = (
+                    f"{matched_cust['name']} has no unpaid Udharo. "
+                    f"Total purchases are {format_npr_spoken(total_purchases)}."
+                )
+        else:
+            cust_space = get_customers_space(db_path)
+            reply = (
+                f"You have {cust_space.summary.total_customers} customers. "
+                f"{cust_space.summary.customers_with_udharo} have unpaid Udharo totaling "
+                f"{format_npr(cust_space.summary.total_udharo_receivable_npr)}."
+            )
+            tts_text = cust_space.tts_text
+            if cust_space.summary.total_udharo_receivable_npr > 0:
+                hud_state = "alert"
+
+    elif tool_name == "get_financial_summary":
+        with db_session(db_path) as conn:
+            tx_rows = conn.execute("SELECT type, total_amount FROM transactions").fetchall()
+        revenue = round(sum(float(r["total_amount"]) for r in tx_rows if r["type"] == "sale"), 2)
+        expenses = round(
+            sum(float(r["total_amount"]) for r in tx_rows if r["type"] in ("purchase", "expense")),
+            2,
+        )
+        net_profit = round(revenue - expenses, 2)
+        reply = (
+            f"Confirmed sales revenue is {format_npr(revenue)}, expenses are {format_npr(expenses)}, "
+            f"and net profit is {format_npr(net_profit)}."
+        )
+        tts_text = (
+            f"Confirmed sales revenue is {format_npr_spoken(revenue)}, expenses are "
+            f"{format_npr_spoken(expenses)}, and net profit is {format_npr_spoken(net_profit)}."
+        )
+
+    elif tool_name == "log_sale":
+        customer_name = str(args.get("customer_name", "Walk-in Customer")).strip() or "Walk-in Customer"
+        item_name = str(args.get("item_name", "")).strip()
+        quantity = _safe_float(args.get("quantity"))
+        payment_status = cast(PaymentStatus, str(args.get("payment_status", "paid")))
+        if payment_status not in ("paid", "udharo", "partial"):
+            payment_status = "paid"
+
+        matched_item = _find_inventory_by_name(inventory_items, item_name)
+        if matched_item is None or quantity is None or quantity <= 0:
+            reply = "I could not match the inventory item or quantity for that sale. Please specify the item name and a valid quantity."
+            tts_text = reply
+            hud_state = "alert"
+        else:
+            current_qty = float(matched_item["quantity"])
+            unit_price = float(matched_item["selling_price"])
+            total_amount = round(quantity * unit_price, 2)
+            if payment_status == "paid":
+                paid_amount = total_amount
+                udharo_amount = 0.0
+            elif payment_status == "udharo":
+                paid_amount = 0.0
+                udharo_amount = total_amount
+            else:
+                parsed_paid = _safe_float(args.get("paid_amount"))
+                paid_amount = round(parsed_paid if parsed_paid is not None else 0.0, 2)
+                paid_amount = max(0.0, min(total_amount, paid_amount))
+                udharo_amount = round(total_amount - paid_amount, 2)
+
+            existing_cust = _find_customer_by_name(customers, customer_name, exact_only=True)
+            resolved_cust_name = str(existing_cust["name"]) if existing_cust else customer_name
+            current_udharo = float(existing_cust["udharo_balance"]) if existing_cust else 0.0
+
+            summary_text = (
+                f"Log {payment_status} sale: {format_qty(quantity)} {matched_item['unit']} of "
+                f"{matched_item['name']} to {resolved_cust_name} for {format_npr(total_amount)}"
+            )
+            diff_preview = {
+                "customer_name": resolved_cust_name,
+                "item_name": matched_item["name"],
+                "quantity_before": current_qty,
+                "quantity_after": round(current_qty - quantity, 2),
+                "unit": matched_item["unit"],
+                "unit_price_npr": unit_price,
+                "total_amount_npr": total_amount,
+                "payment_status": payment_status,
+                "paid_amount_npr": paid_amount,
+                "udharo_amount_npr": udharo_amount,
+                "customer_udharo_before_npr": current_udharo,
+                "customer_udharo_after_npr": round(current_udharo + udharo_amount, 2),
+            }
+            payload = {
+                "customer_name": resolved_cust_name,
+                "inventory_id": int(matched_item["id"]),
+                "quantity": quantity,
+                "unit_price": unit_price,
+                "payment_status": payment_status,
+                "paid_amount": paid_amount,
+            }
+            pending_action = stage_pending_action(
+                db_path,
+                action_type="log_sale",
+                summary_text=summary_text,
+                payload=payload,
+                diff_preview=diff_preview,
+            )
+            hud_state = "awaiting_confirmation"
+            reply = (
+                f"Ready to record {format_qty(quantity)} {matched_item['unit']} of "
+                f"{matched_item['name']} for {resolved_cust_name} ({payment_status}) "
+                f"totaling {format_npr(total_amount)}. Please confirm to apply."
+            )
+            tts_text = (
+                f"I prepared a {payment_status} sale of {format_qty(quantity)} "
+                f"{matched_item['unit']} of {matched_item['name']} for {resolved_cust_name} "
+                f"totaling {format_npr_spoken(total_amount)}. Tap confirm to save it."
+            )
+
+    elif tool_name == "record_payment":
+        customer_name = str(args.get("customer_name", "")).strip()
+        parsed_amount = _safe_float(args.get("amount"))
+        amount = round(parsed_amount, 2) if parsed_amount is not None else 0.0
+        matched_cust = _find_customer_by_name(customers, customer_name)
+        if matched_cust is None or amount <= 0:
+            reply = "Please specify an existing customer and a valid payment amount in rupees."
+            tts_text = reply
+            hud_state = "alert"
+        else:
+            current_balance = round(float(matched_cust["udharo_balance"]), 2)
+            new_balance = round(max(0.0, current_balance - amount), 2)
+            summary_text = (
+                f"Record Udharo payment of {format_npr(amount)} from {matched_cust['name']}"
+            )
+            diff_preview = {
+                "customer_name": matched_cust["name"],
+                "payment_amount_npr": amount,
+                "udharo_before_npr": current_balance,
+                "udharo_after_npr": new_balance,
+            }
+            payload = {
+                "customer_id": int(matched_cust["id"]),
+                "amount": amount,
+            }
+            pending_action = stage_pending_action(
+                db_path,
+                action_type="record_payment",
+                summary_text=summary_text,
+                payload=payload,
+                diff_preview=diff_preview,
+            )
+            hud_state = "awaiting_confirmation"
+            reply = (
+                f"Ready to record a payment of {format_npr(amount)} from {matched_cust['name']}. "
+                f"Udharo balance will drop from {format_npr(current_balance)} to {format_npr(new_balance)}. "
+                "Please confirm to apply."
+            )
+            tts_text = (
+                f"I prepared a payment of {format_npr_spoken(amount)} from {matched_cust['name']}, "
+                f"bringing their Udharo balance to {format_npr_spoken(new_balance)}. Tap confirm to save."
+            )
+
+    elif tool_name == "update_stock":
+        item_name = str(args.get("item_name", "")).strip()
+        matched_item = _find_inventory_by_name(inventory_items, item_name)
+        parsed_delta = _safe_float(args.get("delta")) if "delta" in args and args.get("delta") is not None else None
+        parsed_new_qty = (
+            _safe_float(args.get("new_quantity"))
+            if "new_quantity" in args and args.get("new_quantity") is not None
+            else None
+        )
+        if matched_item is None or (parsed_delta is None and parsed_new_qty is None):
+            reply = "Please specify a valid inventory item and numeric quantity to update stock."
+            tts_text = reply
+            hud_state = "alert"
+        else:
+            current_qty = float(matched_item["quantity"])
+            if parsed_delta is not None:
+                target_qty = round(current_qty + parsed_delta, 2)
+                payload = {"inventory_id": int(matched_item["id"]), "delta": parsed_delta}
+            else:
+                assert parsed_new_qty is not None
+                target_qty = round(parsed_new_qty, 2)
+                payload = {"inventory_id": int(matched_item["id"]), "new_quantity": target_qty}
+
+            summary_text = (
+                f"Update {matched_item['name']} stock from {format_qty(current_qty)} to "
+                f"{format_qty(target_qty)} {matched_item['unit']}"
+            )
+            diff_preview = {
+                "item_name": matched_item["name"],
+                "quantity_before": current_qty,
+                "quantity_after": target_qty,
+                "unit": matched_item["unit"],
+            }
+            pending_action = stage_pending_action(
+                db_path,
+                action_type="update_stock",
+                summary_text=summary_text,
+                payload=payload,
+                diff_preview=diff_preview,
+            )
+            hud_state = "awaiting_confirmation"
+            reply = (
+                f"Ready to update {matched_item['name']} stock from {format_qty(current_qty)} "
+                f"to {format_qty(target_qty)} {matched_item['unit']}. Please confirm to apply."
+            )
+            tts_text = (
+                f"I prepared a stock update for {matched_item['name']} from "
+                f"{format_qty(current_qty)} to {format_qty(target_qty)} {matched_item['unit']}. "
+                "Tap confirm to save."
+            )
+
+    elif tool_name == "draft_message":
+        channel = cast(MessageChannel, str(args.get("channel", "local")))
+        if channel not in ("whatsapp", "email", "local"):
+            channel = "local"
+        recipient_name = str(args.get("recipient_name", "Factory Contact")).strip()
+        recipient_contact = str(args.get("recipient_contact", "")).strip()
+        subject = str(args.get("subject", f"Message for {recipient_name}")).strip()
+        body = str(args.get("body", "")).strip()
+
+        summary_text = f"Send {channel} message to {recipient_name}: {subject}"
+        diff_preview = {
+            "channel": channel,
+            "recipient_name": recipient_name,
+            "recipient_contact": recipient_contact,
+            "subject": subject,
+            "body": body,
+        }
+        payload = dict(diff_preview)
+        pending_action = stage_pending_action(
+            db_path,
+            action_type="send_message",
+            summary_text=summary_text,
+            payload=payload,
+            diff_preview=diff_preview,
+        )
+        hud_state = "awaiting_confirmation"
+        reply = (
+            f"I drafted a {channel} message to {recipient_name} ({subject}). "
+            "Please confirm to send and log it in the Outbox."
+        )
+        tts_text = (
+            f"I drafted a {channel} message to {recipient_name}. Tap confirm to send it."
+        )
+
+    else:
+        reply = decision.direct_reply or "How can I help with your factory operations today?"
+        tts_text = reply
+
+    # Always weave automatic unpaid Udharo reminder into reply & tts_text if not already stated.
+    if reminder is not None:
+        bal_str = format_npr(reminder.udharo_balance)
+        bal_spoken = format_npr_spoken(reminder.udharo_balance)
+        already_mentioned = (
+            bal_str.lower() in reply.lower() or bal_spoken.lower() in reply.lower()
+        )
+        if not already_mentioned:
+            reply = f"{reply} {reminder.reminder_text}"
+            tts_text = f"{tts_text} {reminder.reminder_text}"
+
+    clean_tts = sanitize_tts(tts_text)
+    _record_chat_history(
+        db_path,
+        session_id=session_id,
+        user_message=cleaned_message,
+        assistant_reply=reply,
+        metadata={
+            "hud_state": hud_state,
+            "pending_action_id": pending_action.id if pending_action else None,
+            "customer_reminder": reminder.model_dump() if reminder else None,
+        },
+    )
+
+    return ChatResponse(
+        reply=reply,
+        session_id=session_id,
+        pending_action=pending_action,
+        customer_reminder=reminder,
+        hud_state=hud_state,
+        tts_text=clean_tts,
+    )
