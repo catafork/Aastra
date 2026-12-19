@@ -24,6 +24,8 @@ from aastra.services.ai_client import AIClient
 from aastra.services.alerts import get_active_alerts
 from aastra.services.customers import get_customers_space
 from aastra.services.inventory import get_inventory_space
+from aastra.services.suggestions import format_pulse_for_prompt, get_business_pulse
+from aastra.services.suppliers import research_nepal_suppliers
 
 
 def _utc_now_iso() -> str:
@@ -131,6 +133,7 @@ def _build_system_prompt(
     inventory_items: list[dict[str, Any]],
     customers: list[dict[str, Any]],
     reminder: CustomerReminderResponse | None,
+    pulse_summary: str,
 ) -> str:
     low_stock = [
         f"{item['name']} ({format_qty(float(item['quantity']))}/{format_qty(float(item['reorder_threshold']))} {item['unit']})"
@@ -147,6 +150,7 @@ def _build_system_prompt(
         "Use read-only tools immediately to answer questions from live SQLite data.",
         "For any state-changing action (sale, payment, stock change, message), call exactly one mutating tool so it is staged for 1-click user confirmation.",
         "If tool calling is unavailable, respond with a single JSON object: {\"tool\": \"...\", \"arguments\": {...}}.",
+        pulse_summary,
         f"Low-stock items: {', '.join(low_stock) if low_stock else 'None'}.",
         f"Open Udharo balances: {', '.join(open_udharo) if open_udharo else 'None'}.",
     ]
@@ -239,7 +243,13 @@ def handle_chat_turn(
     cleaned_message = message.strip()
     inventory_items, customers = _load_brain_context(db_path)
     reminder = _build_customer_reminder(db_path, cleaned_message, customers)
-    system_context = _build_system_prompt(inventory_items, customers, reminder)
+    live_pulse = get_business_pulse(db_path)
+    system_context = _build_system_prompt(
+        inventory_items,
+        customers,
+        reminder,
+        format_pulse_for_prompt(live_pulse),
+    )
 
     client = AIClient(settings)
     decision = client.decide(
@@ -341,6 +351,39 @@ def handle_chat_turn(
             tts_text = cust_space.tts_text
             if cust_space.summary.total_udharo_receivable_npr > 0:
                 hud_state = "alert"
+
+    elif tool_name == "get_business_pulse":
+        if not live_pulse.suggestions:
+            reply = "Your factory Business Pulse is clear right now with no urgent items."
+            tts_text = live_pulse.tts_text
+            hud_state = "idle"
+        else:
+            top_items = "; ".join(
+                f"{card.title} ({card.description})" for card in live_pulse.suggestions[:4]
+            )
+            reply = (
+                f"Here is your live Business Pulse ({live_pulse.summary.high_priority_count} "
+                f"high-priority actions): {top_items}"
+            )
+            tts_text = live_pulse.tts_text
+            hud_state = live_pulse.hud_state
+
+    elif tool_name == "research_supplier_prices":
+        item_query = str(args.get("item") or args.get("item_name") or "").strip()
+        if not item_query:
+            reply = "Please specify which inventory item you would like to compare Nepal supplier prices for."
+            tts_text = reply
+            hud_state = "alert"
+        else:
+            research = research_nepal_suppliers(db_path, item_query)
+            options_summary = "; ".join(
+                f"{q.supplier_name} ({q.city}): {format_npr(q.unit_price_npr)}/{research.unit} "
+                f"(est. {format_npr(q.estimated_total_npr)})"
+                for q in research.suppliers[:3]
+            )
+            reply = f"{research.recommended_action} Options compared: {options_summary}."
+            tts_text = research.tts_text
+            hud_state = "idle" if reminder is None else "alert"
 
     elif tool_name == "get_financial_summary":
         with db_session(db_path) as conn:

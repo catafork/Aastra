@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import FastAPI, File, Request, UploadFile
+from fastapi import FastAPI, File, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -19,6 +19,7 @@ from aastra.schemas import (
     ActionResolutionResponse,
     AlertsResponse,
     BillUploadResponse,
+    BusinessPulseResponse,
     ChatRequest,
     ChatResponse,
     CustomerDetailResponse,
@@ -31,6 +32,7 @@ from aastra.schemas import (
     MessagesOutboxResponse,
     SeededCounts,
     StockSheetUploadResponse,
+    SupplierResearchResponse,
     UnifiedSearchResponse,
     VoiceRequest,
 )
@@ -44,6 +46,8 @@ from aastra.services.inventory import get_inventory_space
 from aastra.services.messages import get_messages_outbox
 from aastra.services.search import search_all_spaces
 from aastra.services.stock_sheets import process_stock_sheet_upload
+from aastra.services.suggestions import get_business_pulse
+from aastra.services.suppliers import research_nepal_suppliers
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -264,6 +268,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             file_bytes=file_bytes,
             filename=file.filename or "stock_sheet.csv",
         )
+
+    @app.get(
+        "/api/suggestions",
+        response_model=BusinessPulseResponse,
+        tags=["Business Pulse"],
+    )
+    def business_pulse_suggestions() -> BusinessPulseResponse:
+        """Return prioritized, data-backed Business Pulse action cards from live SQLite data."""
+        return get_business_pulse(runtime_settings.resolved_db_path)
+
+    @app.get(
+        "/api/suppliers/research",
+        response_model=SupplierResearchResponse,
+        tags=["Suppliers Space"],
+    )
+    def supplier_price_research(
+        item: Annotated[str, Query(..., min_length=1, description="Inventory item name or SKU to compare")],
+    ) -> SupplierResearchResponse:
+        """Compare local Nepal Supplier Catalog prices, estimate reorder cost, and log research."""
+        if not item.strip():
+            raise RequestValidationError(
+                [
+                    {
+                        "type": "string_too_short",
+                        "loc": ("query", "item"),
+                        "msg": "Item query cannot be blank.",
+                        "input": item,
+                    }
+                ]
+            )
+        return research_nepal_suppliers(runtime_settings.resolved_db_path, item)
 
     return app
 

@@ -70,6 +70,26 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_business_pulse",
+            "description": "Get prioritized Business Pulse suggestions from live low stock, Udharo, discrepancies, and top movers.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "research_supplier_prices",
+            "description": "Compare local Nepal Supplier Catalog reorder prices and NPR cost estimates for an item.",
+            "parameters": {
+                "type": "object",
+                "properties": {"item": {"type": "string"}},
+                "required": ["item"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "log_sale",
             "description": "Stage a Pending Action to record a paid, partial, or Udharo customer sale.",
             "parameters": {
@@ -366,6 +386,51 @@ def _mock_decide(
             )
 
     # 5. Read-only queries
+    if any(
+        kw in lowered
+        for kw in (
+            "supplier price",
+            "supplier prices",
+            "compare supplier",
+            "compare price",
+            "compare prices",
+            "wholesale price",
+            "cheaper supplier",
+            "supplier research",
+            "supplier catalog",
+            "where to reorder",
+            "where should i reorder",
+            "reorder cost",
+            "reorder price",
+        )
+    ):
+        if matched_item is not None:
+            query_item = str(matched_item["name"])
+        else:
+            for_match = re.search(r"\bfor\s+([a-zA-Z0-9][a-zA-Z0-9\s\-&]{1,60})", message)
+            query_item = for_match.group(1).strip(" ?.,!") if for_match else message.strip()
+        return ToolDecision(
+            tool_name="research_supplier_prices",
+            arguments={"item": query_item},
+        )
+
+    if any(
+        kw in lowered
+        for kw in (
+            "business pulse",
+            "suggestion",
+            "focus on",
+            "priorit",
+            "what should i do",
+            "recommend",
+            "top selling",
+            "top mover",
+            "best selling",
+            "advice",
+        )
+    ):
+        return ToolDecision(tool_name="get_business_pulse", arguments={})
+
     if any(kw in lowered for kw in ("alert", "low stock", "running out", "reorder", "discrepancy")):
         return ToolDecision(tool_name="get_low_stock_alerts", arguments={})
 

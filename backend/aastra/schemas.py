@@ -570,3 +570,93 @@ class StockSheetUploadResponse(SpokenResponse):
     new_items: list[StockSheetNewItemPreview]
     flagged_rows: list[StockSheetFlaggedRow]
     pending_action: PendingActionResponse | None = None
+
+
+SuggestionPriority = Literal["high", "medium", "low"]
+SuggestionCategory = Literal[
+    "bill_discrepancy",
+    "low_stock",
+    "udharo_collection",
+    "top_mover",
+]
+
+
+class BusinessPulseSuggestion(BaseModel):
+    """Single prioritized, data-backed Business Pulse action card."""
+
+    id: str
+    category: SuggestionCategory
+    priority: SuggestionPriority
+    title: str
+    description: str
+    recommended_action: str
+    suggested_prompt: str
+    metrics: dict[str, Any] = Field(default_factory=dict)
+
+
+class BusinessPulseSummary(BaseModel):
+    """Live factory operational counts backing the Business Pulse."""
+
+    total_suggestions: int
+    high_priority_count: int
+    medium_priority_count: int
+    low_priority_count: int
+    low_stock_items_count: int
+    unresolved_discrepancies_count: int
+    open_udharo_customers_count: int
+    total_udharo_receivable_npr: float
+
+
+class BusinessPulseResponse(SpokenResponse):
+    """Prioritized Business Pulse suggestions computed directly from SQLite."""
+
+    generated_at: str
+    summary: BusinessPulseSummary
+    suggestions: list[BusinessPulseSuggestion]
+
+
+class MatchedInventorySummary(BaseModel):
+    """Live Inventory Item matched during a Supplier Catalog price lookup."""
+
+    id: int
+    sku: str
+    name: str
+    category: str
+    quantity: float
+    reorder_threshold: float
+    unit: str
+    unit_cost: float
+    selling_price: float
+    supplier_name: str
+    is_low_stock: bool
+
+
+class SupplierQuoteOption(BaseModel):
+    """Single local Nepal supplier quote from the deterministic Supplier Catalog."""
+
+    supplier_name: str
+    city: str
+    contact: str
+    unit_price_npr: float
+    min_order_qty: float
+    lead_time_days: int
+    estimated_total_npr: float
+    savings_vs_current_npr: float | None = None
+    notes: str
+    is_current_supplier: bool = False
+
+
+class SupplierResearchResponse(SpokenResponse):
+    """Deterministic local Nepal Supplier Catalog comparison and reorder estimate."""
+
+    query: str
+    matched_inventory_item: MatchedInventorySummary | None = None
+    recommended_reorder_quantity: float
+    unit: str
+    current_unit_cost_npr: float | None = None
+    suppliers: list[SupplierQuoteOption]
+    best_option: SupplierQuoteOption
+    estimated_best_total_npr: float
+    potential_savings_npr: float
+    recommended_action: str
+    research_log_id: int
