@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { useTheme } from '../../context/ThemeContext';
 
-const WHITE_LOGO_SRC = '/assets/aastra-White.png';
-const DARK_LOGO_SRC = '/assets/aastra-dark.png';
+const WHITE_LOGO_SRC = '/assets/logos/aastra-white.png';
+const DARK_LOGO_SRC = '/assets/logos/aastra-dark.png';
 
 interface AastraLogoProps {
   /**

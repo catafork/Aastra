@@ -46,6 +46,13 @@ import {
   apiUpdateInventoryItem,
   apiUpdateInventoryStock,
   apiUpdateParty,
+  apiVoiceSetLanguage,
+  apiVoiceSetMode,
+  apiVoiceSetOwner,
+  apiVoiceStart,
+  apiVoiceState,
+  apiVoiceStop,
+  apiVoiceSubscribeEvents,
   type AastraAnalystBrief,
   type AastraBillUploadResponse,
   type AastraLiveState,
@@ -106,6 +113,19 @@ function MiniSparkBars({ color, values }: { color: string; values: number[] }) {
         />
       ))}
     </span>
+  );
+}
+
+const VOICE_WRITE_TOOLS = new Set([
+  'record_ledger_entry',
+  'add_inventory_item',
+  'update_inventory_stock',
+  'mark_party_favorite',
+]);
+
+function isBareWakePhrase(text: string): boolean {
+  return /^(?:(?:(?:hey|hi|hello|ok|okay|yo|arya|हे|हेइ|हेलो|है|हैलो|हाय|हरे|हारे|अरे|अर्य|या|यी|ये|ए|ऐ|ओइ|ओए)\s*)?)(?:a?astr[ao]a?|a?asthra|a?yastraa?|austra|ostra|आस्त्रा?|अस्त्रा?|आस्ट्रा?|अस्ट्रा?|आष्ट्रा?|अष्ट्रा?|एस्त्रा?|एस्ट्रा?|एओस्ट्रा?|एओस्त्रा?|ओस्ट्रा?|ओस्त्रा?|यास्ता?|यास्तो|याँस्ता?|याँस्तो|यास्टा?|यास्टो|आष्टा(?:हरू)?|अस्टर|आस्टर)[\s,.:;!?।-]*$/i.test(
+    text.trim()
   );
 }
 
@@ -196,6 +216,10 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
   // AASTRA Assistant stays ON by default; mic listening is toggled separately!
   const [aastraEnabled] = useState(true);
   const [voiceListening, setVoiceListening] = useState(false);
+  const [voiceBridgeOnline, setVoiceBridgeOnline] = useState(false);
+  const [voiceLang, setVoiceLang] = useState<'en' | 'ne'>('en');
+  const [voiceMode, setVoiceMode] = useState<'cloud' | 'local'>('cloud');
+  const [voiceStatus, setVoiceStatus] = useState<string>('');
   const [aastraThinking, setAastraThinking] = useState(false);
   const [railError, setRailError] = useState<string | null>(null);
   const [railMessages, setRailMessages] = useState<
@@ -204,6 +228,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
       role: 'user' | 'assistant' | 'error';
       text: string;
       undoActionId?: number;
+      undoLedgerId?: string;
       undone?: boolean;
       analysis?: AastraAnalystBrief | null;
     }>
@@ -216,13 +241,18 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
   const [lastHeard, setLastHeard] = useState<string | null>(null);
   const [commandResult, setCommandResult] = useState<CommandResult | null>(null);
   const recognitionRef = useRef<SpeechRecInstance | null>(null);
+  const voiceBridgeOnlineRef = useRef(false);
+  const voiceAwakeRef = useRef(false);
+  const pendingVoiceUndoLedgerIdRef = useRef<string | undefined>(undefined);
+  const loadAllRef = useRef<(silent?: boolean) => void>(() => {});
 
   const appendRailMessage = useCallback(
     (
       role: 'user' | 'assistant' | 'error',
       text: string,
       undoActionId?: number,
-      analysis?: AastraAnalystBrief | null
+      analysis?: AastraAnalystBrief | null,
+      undoLedgerId?: string
     ) => {
       setRailMessages((prev) => [
         ...prev.slice(-11),
@@ -231,6 +261,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
           role,
           text,
           ...(typeof undoActionId === 'number' ? { undoActionId, undone: false } : {}),
+          ...(undoLedgerId ? { undoLedgerId, undone: false } : {}),
           ...(analysis ? { analysis } : {}),
         },
       ]);
@@ -289,10 +320,119 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
   }, [authReady, user, profile, loadAll]);
 
   useEffect(() => {
+    loadAllRef.current = (silent = true) => {
+      void loadAll(silent);
+    };
+  }, [loadAll]);
+
+  useEffect(() => {
+    if (!authReady || !user || !profile) return;
+    // Share the signed-in business id with the Python voice bridge so hands-free
+    // wake-word activation ("Hey Astra" / "हे आस्त्रा") can access SQLite workspace tools immediately.
+    void apiVoiceSetOwner();
+  }, [authReady, user, profile]);
+
+  useEffect(() => {
+    let active = true;
+    void apiVoiceState().then((st) => {
+      if (!active) return;
+      const online = Boolean(st.backend_ready && !st.offline);
+      voiceBridgeOnlineRef.current = online;
+      setVoiceBridgeOnline(online);
+      if (online) {
+        setVoiceListening(Boolean(st.running));
+        voiceAwakeRef.current = Boolean(st.awake);
+        if (st.language === 'en' || st.language === 'ne') setVoiceLang(st.language);
+        if (st.mode === 'cloud' || st.mode === 'local') setVoiceMode(st.mode);
+      }
+    });
+
+    const unsubscribe = apiVoiceSubscribeEvents((event) => {
+      if (!active) return;
+      if (event.type === 'state' && event.state) {
+        const online = Boolean(event.state.backend_ready && !event.state.offline);
+        voiceBridgeOnlineRef.current = online;
+        setVoiceBridgeOnline(online);
+        setVoiceListening(Boolean(event.state.running));
+        voiceAwakeRef.current = Boolean(event.state.awake);
+        if (event.state.language === 'en' || event.state.language === 'ne') {
+          setVoiceLang(event.state.language);
+        }
+        if (event.state.mode === 'cloud' || event.state.mode === 'local') {
+          setVoiceMode(event.state.mode);
+        }
+      } else if (event.type === 'language_changed') {
+        if (event.language === 'en' || event.language === 'ne') {
+          setVoiceLang(event.language);
+        }
+      } else if (event.type === 'mode_changed') {
+        if (event.mode === 'cloud' || event.mode === 'local') {
+          setVoiceMode(event.mode);
+        }
+      } else if (event.type === 'wake_word') {
+        setVoiceListening(true);
+        voiceAwakeRef.current = true;
+        setVoiceStatus('Wake word heard');
+        if (event.text) setLastHeard(event.text);
+      } else if (event.type === 'status' && event.value) {
+        setVoiceStatus(event.value);
+        if (/wake word|listening|hearing/i.test(event.value)) {
+          setVoiceListening(true);
+        } else if (/waiting for/i.test(event.value)) {
+          setVoiceListening(false);
+        } else if (/stopped/i.test(event.value)) {
+          setVoiceListening(false);
+          voiceAwakeRef.current = false;
+        }
+      } else if (event.type === 'tool_call' && event.name) {
+        if (VOICE_WRITE_TOOLS.has(event.name)) {
+          const resultObj = event.result as Record<string, unknown> | undefined;
+          const resultOk = !resultObj || resultObj.ok !== false;
+          if (resultOk) {
+            if (event.name === 'record_ledger_entry') {
+              const entryObj = resultObj?.entry as { id?: unknown } | undefined;
+              if (typeof entryObj?.id === 'string' && entryObj.id.startsWith('aastra-tx-')) {
+                pendingVoiceUndoLedgerIdRef.current = entryObj.id;
+              }
+            }
+            loadAllRef.current(true);
+          }
+        }
+      } else if (event.type === 'turn' && event.text) {
+        const text = event.text.trim();
+        if (!text) return;
+        if (event.role === 'user') {
+          if (!isBareWakePhrase(text)) {
+            setLastHeard(text);
+            setLiveTranscript('');
+            appendRailMessage('user', text);
+          }
+        } else if (event.role === 'assistant') {
+          const undoLedgerId = pendingVoiceUndoLedgerIdRef.current;
+          pendingVoiceUndoLedgerIdRef.current = undefined;
+          setCommandResult({
+            intent: 'unknown',
+            userPrompt: '',
+            cleanedPrompt: '',
+            assistantReply: text,
+            spokenText: text,
+            pendingAction: null,
+            wakeWordDetected: voiceAwakeRef.current,
+            dataHighlight: null,
+          });
+          appendRailMessage('assistant', text, undefined, null, undoLedgerId);
+        }
+      } else if (event.type === 'error' && event.message) {
+        setRailError(event.message);
+      }
+    });
+
     return () => {
+      active = false;
+      unsubscribe();
       recognitionRef.current?.stop();
     };
-  }, []);
+  }, [appendRailMessage]);
 
   useEffect(() => {
     const refresh = () => { if (document.visibilityState === 'visible') void loadAll(true); };
@@ -417,6 +557,32 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
     },
     [aastraState, appendRailMessage, busy, aastraPending, loadAll, scopedParty]
   );
+
+  const handleUndoVoiceLedgerEntry = async (msgId: string, ledgerId: string) => {
+    if (busy) return;
+    setBusy(true);
+    setAastraThinking(true);
+    setError(null);
+    setRailError(null);
+    try {
+      await apiDeleteLedgerEntry(ledgerId);
+      setRailMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, undone: true } : m))
+      );
+      const undoneMsg = 'Undid the last voice entry and restored stock and balances.';
+      appendRailMessage('assistant', undoneMsg);
+      showNotice(undoneMsg);
+      await loadAll(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not undo voice entry.';
+      setError(msg);
+      setRailError(msg);
+      appendRailMessage('error', msg);
+    } finally {
+      setAastraThinking(false);
+      setBusy(false);
+    }
+  };
 
   const handleUndoAastraAction = async (msgId: string, actionId: number) => {
     if (busy) return;
@@ -605,18 +771,27 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
     }
   };
 
-  const toggleVoiceListening = () => {
-    if (voiceListening) {
-      setVoiceListening(false);
-      setLiveTranscript('');
-      recognitionRef.current?.stop();
-      recognitionRef.current = null;
-      return;
-    }
+  const changeVoiceLanguage = (lang: 'en' | 'ne') => {
+    if (lang === voiceLang) return;
+    setVoiceLang(lang);
+    void apiVoiceSetLanguage(lang)
+      .then((st) => {
+        if (st.language === 'en' || st.language === 'ne') setVoiceLang(st.language);
+      })
+      .catch(() => undefined);
+  };
 
-    setError(null);
-    setRailError(null);
+  const changeVoiceMode = (mode: 'cloud' | 'local') => {
+    if (mode === voiceMode) return;
+    setVoiceMode(mode);
+    void apiVoiceSetMode(mode)
+      .then((st) => {
+        if (st.mode === 'cloud' || st.mode === 'local') setVoiceMode(st.mode);
+      })
+      .catch(() => undefined);
+  };
 
+  const startBrowserSpeech = () => {
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecInstance;
       webkitSpeechRecognition?: new () => SpeechRecInstance;
@@ -633,7 +808,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
 
     try {
       const recognition = new Rec();
-      recognition.lang = 'en-IN';
+      recognition.lang = voiceLang === 'ne' ? 'ne-NP' : 'en-IN';
       recognition.continuous = true;
       recognition.interimResults = true;
       recognition.onresult = (event) => {
@@ -667,6 +842,36 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
       setVoiceListening(false);
       showNotice('Allow microphone access or type any command below.');
     }
+  };
+
+  const toggleVoiceListening = () => {
+    if (voiceListening) {
+      setVoiceListening(false);
+      setLiveTranscript('');
+      recognitionRef.current?.stop();
+      recognitionRef.current = null;
+      void apiVoiceStop().catch(() => undefined);
+      return;
+    }
+
+    setError(null);
+    setRailError(null);
+
+    void apiVoiceStart()
+      .then((st) => {
+        if (st.running) {
+          voiceBridgeOnlineRef.current = true;
+          setVoiceBridgeOnline(true);
+          setVoiceListening(true);
+          if (st.language === 'en' || st.language === 'ne') setVoiceLang(st.language);
+          if (st.mode === 'cloud' || st.mode === 'local') setVoiceMode(st.mode);
+          return;
+        }
+        startBrowserSpeech();
+      })
+      .catch(() => {
+        startBrowserSpeech();
+      });
   };
 
   const handleCommandSubmit = (e: React.FormEvent) => {
@@ -2395,14 +2600,14 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
             {/* Rail Header */}
             <div className="flex items-center justify-between">
               <span className="font-display text-[15px] font-semibold tracking-[-0.01em]">
-                AASTRA Assistant
+                AASTRA Voice &amp; AI
               </span>
               <span className="inline-flex items-center gap-2 text-[12px] text-white/85">
                 <span
                   className={`w-2 h-2 rounded-full transition-colors ${
                     aastraThinking
                       ? 'bg-[#cdfa2e] animate-ping'
-                      : aastraState?.connected
+                      : voiceListening || aastraState?.connected
                         ? 'bg-[#cdfa2e] animate-pulse'
                         : 'bg-amber-300'
                   }`}
@@ -2411,10 +2616,71 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                   ? 'Thinking...'
                   : voiceListening
                     ? 'Listening live'
-                    : aastraState?.connected
-                      ? 'Ready'
-                      : 'Offline fallback'}
+                    : voiceBridgeOnline
+                      ? 'Voice ready'
+                      : aastraState?.connected
+                        ? 'Ready'
+                        : 'Offline fallback'}
               </span>
+            </div>
+
+            {/* Voice Language & Mode Controls */}
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="inline-flex rounded-full bg-white/10 p-0.5 border border-white/15">
+                <button
+                  type="button"
+                  onClick={() => changeVoiceLanguage('en')}
+                  aria-pressed={voiceLang === 'en'}
+                  className={`px-3 py-1 rounded-full text-[11.5px] font-semibold transition-colors cursor-pointer ${
+                    voiceLang === 'en'
+                      ? 'bg-[#cdfa2e] text-[#0e1710]'
+                      : 'text-white/75 hover:text-white'
+                  }`}
+                >
+                  English
+                </button>
+                <button
+                  type="button"
+                  onClick={() => changeVoiceLanguage('ne')}
+                  aria-pressed={voiceLang === 'ne'}
+                  className={`px-3 py-1 rounded-full text-[11.5px] font-semibold transition-colors cursor-pointer ${
+                    voiceLang === 'ne'
+                      ? 'bg-[#cdfa2e] text-[#0e1710]'
+                      : 'text-white/75 hover:text-white'
+                  }`}
+                >
+                  नेपाली
+                </button>
+              </div>
+
+              {voiceBridgeOnline && (
+                <div className="inline-flex rounded-full bg-white/10 p-0.5 border border-white/15">
+                  <button
+                    type="button"
+                    onClick={() => changeVoiceMode('cloud')}
+                    aria-pressed={voiceMode === 'cloud'}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
+                      voiceMode === 'cloud'
+                        ? 'bg-white text-[#0e1710]'
+                        : 'text-white/70 hover:text-white'
+                    }`}
+                  >
+                    Cloud
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => changeVoiceMode('local')}
+                    aria-pressed={voiceMode === 'local'}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
+                      voiceMode === 'local'
+                        ? 'bg-white text-[#0e1710]'
+                        : 'text-white/70 hover:text-white'
+                    }`}
+                  >
+                    Local
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Mic Listening Toggle Button (AASTRA stays ON either way!) */}
@@ -2462,6 +2728,14 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
               <div className="mt-3 h-5 flex items-center justify-center">
                 <VoiceBars active={voiceListening || aastraThinking} dark={true} />
               </div>
+
+              <p className="mt-1.5 text-[11.5px] text-white/70">
+                {voiceStatus
+                  ? voiceStatus
+                  : voiceBridgeOnline
+                    ? 'Say “Hey Astra” / “हे आस्त्रा” or tap mic · auto-saves to ledger'
+                    : 'Tap mic or type below · auto-saves with 1-click Undo'}
+              </p>
 
               {/* LIVE CONVERSATION / TRANSCRIPT PANEL */}
               <div className="mt-3 w-full text-left">
@@ -2599,25 +2873,32 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                       ) : (
                         msg.text
                       )}
-                      {msg.role === 'assistant' && typeof msg.undoActionId === 'number' && (
-                        <div className="mt-2 flex items-center justify-between gap-2">
-                          <span className="text-[10.5px] text-white/60">
-                            {msg.undone ? 'Reverted' : 'Auto-saved live'}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={busy || msg.undone}
-                            onClick={() => void handleUndoAastraAction(msg.id, msg.undoActionId!)}
-                            className={`px-2.5 py-1 squircle-sm text-[11.5px] font-semibold transition cursor-pointer ${
-                              msg.undone
-                                ? 'bg-white/10 text-white/40 cursor-not-allowed'
-                                : 'bg-[#cdfa2e] text-[#090d10] hover:bg-[#d8ff4a]'
-                            }`}
-                          >
-                            {msg.undone ? 'Undone' : 'Undo'}
-                          </button>
-                        </div>
-                      )}
+                      {msg.role === 'assistant' &&
+                        (typeof msg.undoActionId === 'number' || Boolean(msg.undoLedgerId)) && (
+                          <div className="mt-2 flex items-center justify-between gap-2">
+                            <span className="text-[10.5px] text-white/60">
+                              {msg.undone ? 'Reverted' : 'Auto-saved live'}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={busy || msg.undone}
+                              onClick={() => {
+                                if (typeof msg.undoActionId === 'number') {
+                                  void handleUndoAastraAction(msg.id, msg.undoActionId);
+                                } else if (msg.undoLedgerId) {
+                                  void handleUndoVoiceLedgerEntry(msg.id, msg.undoLedgerId);
+                                }
+                              }}
+                              className={`px-2.5 py-1 squircle-sm text-[11.5px] font-semibold transition cursor-pointer ${
+                                msg.undone
+                                  ? 'bg-white/10 text-white/40 cursor-not-allowed'
+                                  : 'bg-[#cdfa2e] text-[#090d10] hover:bg-[#d8ff4a]'
+                              }`}
+                            >
+                              {msg.undone ? 'Undone' : 'Undo'}
+                            </button>
+                          </div>
+                        )}
                     </div>
                   ))}
 

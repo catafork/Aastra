@@ -20,12 +20,65 @@ import type {
 import type { BusinessType } from '../utils/validation';
 
 export interface BusinessProfile {
+  id?: string;
   ownerId: string;
   username: string;
   businessName: string;
   ownerName: string;
   businessType: BusinessType;
   email?: string;
+}
+
+export interface VoiceBackendState {
+  ok: boolean;
+  backend_ready: boolean;
+  engine_initialized?: boolean;
+  offline?: boolean;
+  running: boolean;
+  awake?: boolean;
+  require_wake_word?: boolean;
+  mode?: 'cloud' | 'local';
+  language?: 'en' | 'ne';
+  mic_name?: string;
+  nvidia_broadcast?: boolean;
+  cloud_key_set?: boolean;
+  piper_en_ok?: boolean;
+  piper_ne_ok?: boolean;
+  ollama_ok?: boolean;
+  ollama_detail?: string;
+  registered_tools?: string[];
+  history_len?: number;
+  error?: string | null;
+}
+
+export interface VoiceBackendEvent {
+  type:
+    | 'state'
+    | 'status'
+    | 'turn'
+    | 'tool_call'
+    | 'error'
+    | 'mode_changed'
+    | 'language_changed'
+    | 'wake_word';
+  value?: string;
+  role?: 'user' | 'assistant';
+  text?: string;
+  lang?: string;
+  engine?: string;
+  ttfa_sec?: number | null;
+  mode?: 'cloud' | 'local';
+  language?: 'en' | 'ne';
+  message?: string;
+  name?: string;
+  args?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  state?: VoiceBackendState;
+  detected?: boolean;
+  command?: string;
+  awake?: boolean;
+  require_wake_word?: boolean;
+  ts?: number;
 }
 
 // In-memory session token (fallback when third-party cookies are blocked in iframes)
@@ -554,4 +607,93 @@ export async function apiDeleteInventoryItem(id: string): Promise<void> {
   await apiRequest<{ ok: boolean }>(`/api/inventory/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
+}
+
+// ============================================================================
+// PYTHON VOICE BRIDGE (`/api/voice/*` -> port 8765)
+// ============================================================================
+
+export async function apiVoiceState(): Promise<VoiceBackendState> {
+  try {
+    return await apiRequest<VoiceBackendState>('/api/voice/state');
+  } catch {
+    return { ok: false, backend_ready: false, offline: true, running: false };
+  }
+}
+
+export async function apiVoiceSetOwner(): Promise<VoiceBackendState> {
+  try {
+    const res = await apiRequest<{ ok: boolean; state: VoiceBackendState }>('/api/voice/owner', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    return res.state;
+  } catch {
+    return { ok: false, backend_ready: false, offline: true, running: false };
+  }
+}
+
+export async function apiVoiceStart(): Promise<VoiceBackendState> {
+  const res = await apiRequest<{ ok: boolean; state: VoiceBackendState }>('/api/voice/start', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+  return res.state;
+}
+
+export async function apiVoiceStop(): Promise<VoiceBackendState> {
+  const res = await apiRequest<{ ok: boolean; state: VoiceBackendState }>('/api/voice/stop', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+  return res.state;
+}
+
+export async function apiVoiceSetMode(mode: 'cloud' | 'local'): Promise<VoiceBackendState> {
+  const res = await apiRequest<{ ok: boolean; state: VoiceBackendState }>('/api/voice/mode', {
+    method: 'POST',
+    body: JSON.stringify({ mode }),
+  });
+  return res.state;
+}
+
+export async function apiVoiceSetLanguage(language: 'en' | 'ne'): Promise<VoiceBackendState> {
+  const res = await apiRequest<{ ok: boolean; state: VoiceBackendState }>('/api/voice/language', {
+    method: 'POST',
+    body: JSON.stringify({ language }),
+  });
+  return res.state;
+}
+
+export async function apiVoiceSendText(
+  text: string,
+  speakReply = false
+): Promise<{ ok: boolean; reply: string; mode?: string; language?: string }> {
+  return apiRequest<{ ok: boolean; reply: string; mode?: string; language?: string }>(
+    '/api/voice/text',
+    {
+      method: 'POST',
+      body: JSON.stringify({ text, speak_reply: speakReply }),
+    }
+  );
+}
+
+export function apiVoiceSubscribeEvents(
+  onEvent: (event: VoiceBackendEvent) => void
+): () => void {
+  if (typeof EventSource === 'undefined') {
+    return () => undefined;
+  }
+  const es = new EventSource('/api/voice/events');
+  es.onmessage = (evt) => {
+    try {
+      const parsed = JSON.parse(evt.data) as VoiceBackendEvent;
+      onEvent(parsed);
+    } catch {
+      // Ignore malformed chunks
+    }
+  };
+  return () => {
+    es.close();
+  };
 }

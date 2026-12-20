@@ -146,7 +146,7 @@ export function LoginPage({ onSuccess, onNavigate }: LoginPageProps) {
         <div className="w-full max-w-[1040px] grid grid-cols-1 lg:grid-cols-12 bg-white border border-[#dfe6ec] squircle-xl overflow-hidden shadow-[0_28px_70px_-28px_rgba(0,0,0,0.45)]">
           <div className="relative hidden lg:flex lg:col-span-5 flex-col justify-between bg-[#111114] text-white p-11 overflow-hidden">
             <img
-              src="/src/assets/images/aastra_invoice_desk_1797681711379.jpg"
+              src="/src/assets/images/workflow_header_bleed_1797703638297.jpg"
               alt="Quiet independent cafe and retail counter at dawn before opening"
               referrerPolicy="no-referrer"
               className="absolute inset-0 w-full h-full object-cover object-center select-none"
