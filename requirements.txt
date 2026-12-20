@@ -53,4 +53,5 @@ truststore==0.10.5
 typing-extensions==4.16.0
 typing-inspection==0.4.5
 urllib3==2.8.1
+websockets==17.4
 wmi==1.5.1
