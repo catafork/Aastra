@@ -84,6 +84,8 @@ def register_workspace_tools(
         date: str = "",
         item_name: str = "",
         units: int = 0,
+        payment_status: str = "",
+        paid_amount: float | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "description": description,
@@ -102,6 +104,13 @@ def register_workspace_tools(
         if units:
             try:
                 payload["units"] = int(units)
+            except (TypeError, ValueError):
+                pass
+        if (payment_status or "").strip().lower() in ("paid", "udharo", "partial"):
+            payload["paymentStatus"] = payment_status.strip().lower()
+        if paid_amount is not None:
+            try:
+                payload["paidAmount"] = float(paid_amount)
             except (TypeError, ValueError):
                 pass
         data = client.post("/api/voice/store/ledger", payload)
@@ -240,9 +249,10 @@ def register_workspace_tools(
         description=(
             "Save a new ledger entry for the shop. Categories: Sale, Sales Return, Purchase, "
             "Purchase Return, Expense, Other Income. Use when the owner asks to record or log "
-            "a sale, purchase, return, expense, or income. For Purchase entries, always include "
-            "item_name and units so the purchased item is added to stock automatically. Do not "
-            "also call update_inventory_stock for the same purchase."
+            "a sale, purchase, return, expense, or income. For Sale and Purchase entries, include "
+            "item_name and units whenever a product and quantity are mentioned so stock updates "
+            "automatically. Do not also call update_inventory_stock for the same transaction. "
+            "For credit/udharo sales to a named customer, set payment_status to 'udharo' (or 'partial' with paid_amount)."
         ),
         parameters={
             "type": "object",
@@ -270,16 +280,25 @@ def register_workspace_tools(
                 "item_name": {
                     "type": "string",
                     "description": (
-                        "For Purchase entries: product name being purchased. Matches an existing "
-                        "stock item by name or creates a new stock item."
+                        "For Sale or Purchase entries: product name being sold or purchased. "
+                        "Matches an existing stock item by name (or creates a new item on Purchase)."
                     ),
                 },
                 "units": {
                     "type": "integer",
                     "description": (
-                        "For Purchase entries: quantity purchased (packets, units, kg, etc.). "
-                        "This quantity is added to stock automatically."
+                        "For Sale or Purchase entries: quantity sold or purchased (packets, units, kg, etc.). "
+                        "Stock is updated automatically."
                     ),
+                },
+                "payment_status": {
+                    "type": "string",
+                    "enum": ["paid", "udharo", "partial"],
+                    "description": "Optional payment status for named-customer sales. Defaults to 'paid'.",
+                },
+                "paid_amount": {
+                    "type": "number",
+                    "description": "Amount paid upfront when payment_status is 'partial'.",
                 },
             },
             "required": ["description", "category", "amount"],

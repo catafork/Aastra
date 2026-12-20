@@ -2,6 +2,7 @@ import asyncio
 from collections import deque
 import io
 import json
+import math
 import queue
 import re
 import sys
@@ -22,6 +23,11 @@ except ImportError:
 import numpy as np
 import sounddevice as sd
 from faster_whisper import WhisperModel
+
+try:
+    from scipy.signal import resample_poly as _scipy_resample_poly
+except ImportError:
+    _scipy_resample_poly = None
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -207,24 +213,93 @@ def is_sleep_command(text: str) -> bool:
 
 
 def resolve_input_device() -> tuple[int | None, str, bool]:
-    """Select the highest-priority available MME microphone."""
+    """Select the highest-priority available microphone (Windows MME priority; default on Linux/macOS)."""
     try:
         devices = sd.query_devices()
         host_apis = sd.query_hostapis()
     except Exception:
         return None, "unavailable", False
 
-    for needle in config.MIC_PRIORITY:
-        for idx, dev in enumerate(devices):
-            if (
-                dev["max_input_channels"] > 0
-                and host_apis[dev["hostapi"]]["name"] == "MME"
-                and needle.lower() in dev["name"].lower()
-            ):
-                is_broadcast = "nvidia broadcast" in dev["name"].lower()
-                return idx, dev["name"], is_broadcast
+    if sys.platform == "win32":
+        for needle in config.MIC_PRIORITY:
+            for idx, dev in enumerate(devices):
+                if (
+                    dev["max_input_channels"] > 0
+                    and host_apis[dev["hostapi"]]["name"] == "MME"
+                    and needle.lower() in dev["name"].lower()
+                ):
+                    is_broadcast = "nvidia broadcast" in dev["name"].lower()
+                    return idx, dev["name"], is_broadcast
+
+    try:
+        default_in = sd.default.device[0]
+        if default_in is not None and 0 <= int(default_in) < len(devices):
+            dev = devices[int(default_in)]
+            if dev["max_input_channels"] > 0:
+                return None, str(dev["name"]), False
+    except Exception:
+        pass
 
     return None, "system default", False
+
+
+def _resolve_stream_samplerate(
+    target_rate: int,
+    *,
+    is_input: bool,
+    device: int | None = None,
+    channels: int = 1,
+    dtype: str = "int16",
+) -> int:
+    """Return target_rate if supported by PortAudio, else the closest supported device rate."""
+    checker = sd.check_input_settings if is_input else sd.check_output_settings
+    candidates: list[int] = [int(target_rate)]
+    for fallback in (48000, 44100, 32000, 24000, 16000):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    try:
+        dev_info = sd.query_devices(device, "input" if is_input else "output")
+        default_sr = int(round(float(dev_info.get("default_samplerate") or 0)))
+        if default_sr > 0 and default_sr not in candidates:
+            candidates.append(default_sr)
+    except Exception:
+        pass
+
+    for rate in candidates:
+        try:
+            checker(device=device, channels=channels, dtype=dtype, samplerate=rate)
+            return rate
+        except Exception:
+            continue
+    return int(target_rate)
+
+
+def _resample_f32(audio: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Resample 1D float32 audio cleanly when hardware rate differs from target rate."""
+    if audio.size == 0 or src_rate == dst_rate or src_rate <= 0 or dst_rate <= 0:
+        return audio.astype(np.float32, copy=False)
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if _scipy_resample_poly is not None:
+        g = math.gcd(int(src_rate), int(dst_rate))
+        up = int(dst_rate) // g
+        down = int(src_rate) // g
+        return np.asarray(_scipy_resample_poly(arr, up, down), dtype=np.float32)
+    dst_len = max(1, int(round(arr.size * float(dst_rate) / float(src_rate))))
+    x_old = np.linspace(0.0, 1.0, num=arr.size, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)
+    return np.interp(x_new, x_old, arr).astype(np.float32)
+
+
+def _resample_pcm16_bytes(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
+    """Resample mono little-endian int16 PCM bytes between sample rates."""
+    if not pcm or src_rate == dst_rate:
+        return pcm
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable <= 0:
+        return b""
+    f32 = np.frombuffer(pcm[:usable], dtype="<i2").astype(np.float32) / 32768.0
+    resampled = _resample_f32(f32, src_rate, dst_rate)
+    return (np.clip(resampled, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
 
 
 def detect_text_language(text: str) -> str:
@@ -312,10 +387,23 @@ class PcmPlayer:
         self._thread.start()
 
     def _run(self) -> None:
-        stream = sd.RawOutputStream(samplerate=self.sample_rate, channels=1, dtype="int16")
-        with self._lock:
-            self._stream = stream
-        stream.start()
+        hw_rate = _resolve_stream_samplerate(
+            self.sample_rate, is_input=False, channels=1, dtype="int16"
+        )
+        try:
+            stream = sd.RawOutputStream(samplerate=hw_rate, channels=1, dtype="int16")
+            with self._lock:
+                self._stream = stream
+            stream.start()
+        except Exception as exc:
+            print(f"[voice] Audio output unavailable ({exc}); continuing without speaker playback.")
+            self._aborted.set()
+            self.clear()
+            return
+
+        if hw_rate != self.sample_rate:
+            print(f"[voice] Speaker output resampling {self.sample_rate}Hz -> {hw_rate}Hz.")
+
         try:
             while True:
                 item = self._q.get()
@@ -333,7 +421,13 @@ class PcmPlayer:
                     else:
                         self._carry = b""
                     if data and not self._aborted.is_set():
-                        stream.write(data)
+                        out_data = (
+                            _resample_pcm16_bytes(data, self.sample_rate, hw_rate)
+                            if hw_rate != self.sample_rate
+                            else data
+                        )
+                        if out_data:
+                            stream.write(out_data)
                 except Exception:
                     # Stream was likely aborted while writing
                     if self._aborted.is_set():
@@ -423,8 +517,15 @@ def _play_audio_interruptible(
 
     try:
         sd.stop()
-        sd.play(audio, samplerate=sample_rate, blocking=False)
-        duration = float(audio.shape[0]) / float(max(1, sample_rate))
+        channels = audio.shape[1] if audio.ndim > 1 else 1
+        play_rate = _resolve_stream_samplerate(
+            sample_rate, is_input=False, channels=channels, dtype="float32"
+        )
+        play_audio = audio
+        if play_rate != sample_rate and channels == 1:
+            play_audio = _resample_f32(audio, sample_rate, play_rate)
+        sd.play(play_audio, samplerate=play_rate, blocking=False)
+        duration = float(play_audio.shape[0]) / float(max(1, play_rate))
         deadline = time.monotonic() + duration + 0.5
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
@@ -684,14 +785,21 @@ class AastraVoice:
     # -------------------------------------------------------------------------
     def calibrate_noise_floor(self, duration_sec: float = 0.4) -> None:
         block_sec = 0.05
-        block_size = int(self.sample_rate * block_sec)
+        hw_rate = _resolve_stream_samplerate(
+            self.sample_rate,
+            is_input=True,
+            device=self.mic_id,
+            channels=1,
+            dtype="float32",
+        )
+        block_size = int(hw_rate * block_sec)
         trim_blocks = int(config.TRIM_START_SECONDS / block_sec)
         sample_blocks = max(4, int(duration_sec / block_sec))
         rms_samples: list[float] = []
 
         try:
             with sd.InputStream(
-                samplerate=self.sample_rate,
+                samplerate=hw_rate,
                 channels=1,
                 dtype="float32",
                 device=self.mic_id,
@@ -819,7 +927,14 @@ class AastraVoice:
         silence_seconds = silence_seconds or config.SILENCE_DURATION_SEC
 
         block_sec = 0.05
-        block_size = int(self.sample_rate * block_sec)
+        hw_rate = _resolve_stream_samplerate(
+            self.sample_rate,
+            is_input=True,
+            device=self.mic_id,
+            channels=1,
+            dtype="float32",
+        )
+        block_size = int(hw_rate * block_sec)
         trim_blocks = int(config.TRIM_START_SECONDS / block_sec)
         pre_roll_blocks = max(1, int(config.PRE_ROLL_SECONDS / block_sec))
         start_timeout_blocks = int(start_timeout_seconds / block_sec)
@@ -837,7 +952,7 @@ class AastraVoice:
         silent_blocks = 0
 
         with sd.InputStream(
-            samplerate=self.sample_rate,
+            samplerate=hw_rate,
             channels=1,
             dtype="float32",
             device=self.mic_id,
@@ -891,6 +1006,8 @@ class AastraVoice:
             captured = captured[:-trim_tail]
 
         audio = np.concatenate(captured).astype(np.float32)
+        if hw_rate != self.sample_rate:
+            audio = _resample_f32(audio, hw_rate, self.sample_rate)
         self.last_stats["audio_sec"] = round(audio.size / self.sample_rate, 2)
         return self.clean_audio(audio, already_trimmed=True)
 
@@ -943,7 +1060,16 @@ class AastraVoice:
         lang = self.language or "en"
         in_rate = config.CLOUD_LIVE_IN_RATE
         out_rate = config.CLOUD_LIVE_OUT_RATE
-        chunk_frames = int(in_rate * config.CLOUD_LIVE_CHUNK_MS / 1000)
+        hw_in_rate = _resolve_stream_samplerate(
+            in_rate,
+            is_input=True,
+            device=self.mic_id,
+            channels=1,
+            dtype="int16",
+        )
+        if hw_in_rate != in_rate:
+            print(f"[live] Mic input resampling {hw_in_rate}Hz -> {in_rate}Hz.")
+        chunk_frames = int(hw_in_rate * config.CLOUD_LIVE_CHUNK_MS / 1000)
         trim_chunks = max(0, int(round(config.TRIM_START_SECONDS * 1000 / config.CLOUD_LIVE_CHUNK_MS)))
         pre_roll_chunks = max(1, int(round(config.PRE_ROLL_SECONDS * 1000 / config.CLOUD_LIVE_CHUNK_MS)))
         silence_chunks_end = max(3, int(round(config.CLOUD_LIVE_SILENCE_SEC * 1000 / config.CLOUD_LIVE_CHUNK_MS)))
@@ -984,7 +1110,7 @@ class AastraVoice:
 
         try:
             with sd.RawInputStream(
-                samplerate=in_rate,
+                samplerate=hw_in_rate,
                 channels=1,
                 dtype="int16",
                 blocksize=chunk_frames,
@@ -1149,6 +1275,9 @@ class AastraVoice:
                                         continue
 
                                     raw_f32 = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                                    if hw_in_rate != in_rate:
+                                        raw_f32 = _resample_f32(raw_f32, hw_in_rate, in_rate)
+                                        raw = _float32_to_pcm16_bytes(raw_f32)
                                     rms = float(np.sqrt(np.mean(raw_f32 * raw_f32)))
 
                                     # Wake-word standby: buffer locally and never stream audio to the
@@ -1267,8 +1396,9 @@ class AastraVoice:
                                         player.abort()
                                         return False
 
+                                    use_piper_ne = session_lang == "ne" and config.PIPER_NE_MODEL.exists()
                                     if isinstance(raw_msg, bytes):
-                                        if session_lang == "ne" or not raw_msg:
+                                        if use_piper_ne or not raw_msg:
                                             continue
                                         if not state["first_audio_logged"]:
                                             base_t = state["turn_end_sent_at"] or time.perf_counter()
@@ -1325,7 +1455,7 @@ class AastraVoice:
                                         elif role == "assistant":
                                             state["out_text"].append(content)
                                             state["last_activity_at"] = time.perf_counter()
-                                            if session_lang == "ne":
+                                            if use_piper_ne:
                                                 # Deepgram has no Nepali TTS voice: speak the reply with local Piper.
                                                 piper_stop = threading.Event()
                                                 state["piper_stop"] = piper_stop
@@ -1389,8 +1519,8 @@ class AastraVoice:
                                                 await ws.send(json.dumps(payload))
                                             emit_status("Thinking / replying...")
                                     elif mtype == "AgentAudioDone":
-                                        heard = "".join(state["in_text"]).strip()
-                                        replied = "".join(state["out_text"]).strip()
+                                        heard = " ".join(state["in_text"]).strip()
+                                        replied = " ".join(state["out_text"]).strip()
                                         ttfa = float(state["first_audio_sec"])
                                         piper_task = state.get("piper_task")
                                         state_ref = state
@@ -1753,11 +1883,14 @@ class AastraVoice:
             return
 
         target_lang = lang or self.language or detect_text_language(text)
-        if target_lang == "ne":
-            raise RuntimeError("Deepgram Flux TTS has no Nepali voice")
+        model = (
+            config.DEEPGRAM_TTS_MODEL_NE
+            if target_lang == "ne"
+            else config.DEEPGRAM_TTS_MODEL_EN
+        )
 
         t0 = time.perf_counter()
-        pcm = deepgram_client.speak_pcm(text, config.DEEPGRAM_TTS_MODEL_EN)
+        pcm = deepgram_client.speak_pcm(text, model)
         if stop_event and stop_event.is_set():
             return
         if not pcm:
@@ -1765,7 +1898,7 @@ class AastraVoice:
 
         audio, sample_rate = _decode_audio_bytes(pcm, default_rate=config.CLOUD_LIVE_OUT_RATE)
         self.last_stats["tts_sec"] = round(time.perf_counter() - t0, 2)
-        self.last_stats["tts_engine"] = f"cloud/deepgram/{config.DEEPGRAM_TTS_MODEL_EN}"
+        self.last_stats["tts_engine"] = f"cloud/deepgram/{model}"
         if audio.size > 0 and not (stop_event and stop_event.is_set()):
             _play_audio_interruptible(audio, sample_rate, stop_event=stop_event)
 
@@ -1840,7 +1973,7 @@ class AastraVoice:
             on_status("Speaking...")
 
         if self.mode == "cloud":
-            if target_lang == "ne":
+            if target_lang == "ne" and config.PIPER_NE_MODEL.exists():
                 self.speak_local(text, lang=target_lang, stop_event=stop_event)
                 return
             try:

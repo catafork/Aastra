@@ -178,7 +178,7 @@ class AastraBridgeServer:
                 "cloud_key_set": bool(config.DEEPGRAM_API_KEY),
                 "piper_en_ok": config.PIPER_EN_MODEL.exists(),
                 "piper_ne_ok": config.PIPER_NE_MODEL.exists(),
-                "env_file": str(config.ENV_FILE),
+                "env_file": str(config.ACTIVE_ENV_FILE),
                 "error": err,
             }
         state = engine.get_state()

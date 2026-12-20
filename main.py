@@ -199,6 +199,7 @@ def start_frontend_process(
     env["AASTRA_VOICE_BACKEND_URL"] = voice_url
     if managed_sqlite:
         env["AASTRA_AUTO_START_BACKEND"] = "false"
+        env["AASTRA_AUTO_START_VOICE"] = "false"
 
     if production:
         env["NODE_ENV"] = "production"

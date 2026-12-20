@@ -57,6 +57,7 @@ import {
   type AastraBillUploadResponse,
   type AastraLiveState,
   type AastraPendingAction,
+  type VoiceBackendState,
 } from '../lib/apiClient';
 import {
   computeAccountingTotals,
@@ -217,6 +218,7 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
   const [aastraEnabled] = useState(true);
   const [voiceListening, setVoiceListening] = useState(false);
   const [voiceBridgeOnline, setVoiceBridgeOnline] = useState(false);
+  const [voiceCloudKeySet, setVoiceCloudKeySet] = useState<boolean | null>(null);
   const [voiceLang, setVoiceLang] = useState<'en' | 'ne'>('en');
   const [voiceMode, setVoiceMode] = useState<'cloud' | 'local'>('cloud');
   const [voiceStatus, setVoiceStatus] = useState<string>('');
@@ -326,110 +328,125 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
   }, [loadAll]);
 
   useEffect(() => {
-    if (!authReady || !user || !profile) return;
+    if (!authReady || !user || !profile || !voiceBridgeOnline) return;
     // Share the signed-in business id with the Python voice bridge so hands-free
     // wake-word activation ("Hey Astra" / "हे आस्त्रा") can access SQLite workspace tools immediately.
     void apiVoiceSetOwner();
-  }, [authReady, user, profile]);
+  }, [authReady, user, profile, voiceBridgeOnline]);
 
   useEffect(() => {
     let active = true;
-    void apiVoiceState().then((st) => {
-      if (!active) return;
+    let unsubscribeSse: (() => void) | null = null;
+
+    const applyVoiceState = (st: VoiceBackendState) => {
       const online = Boolean(st.backend_ready && !st.offline);
       voiceBridgeOnlineRef.current = online;
       setVoiceBridgeOnline(online);
       if (online) {
         setVoiceListening(Boolean(st.running));
         voiceAwakeRef.current = Boolean(st.awake);
+        if (typeof st.cloud_key_set === 'boolean') setVoiceCloudKeySet(st.cloud_key_set);
         if (st.language === 'en' || st.language === 'ne') setVoiceLang(st.language);
         if (st.mode === 'cloud' || st.mode === 'local') setVoiceMode(st.mode);
       }
-    });
+      return online;
+    };
 
-    const unsubscribe = apiVoiceSubscribeEvents((event) => {
-      if (!active) return;
-      if (event.type === 'state' && event.state) {
-        const online = Boolean(event.state.backend_ready && !event.state.offline);
-        voiceBridgeOnlineRef.current = online;
-        setVoiceBridgeOnline(online);
-        setVoiceListening(Boolean(event.state.running));
-        voiceAwakeRef.current = Boolean(event.state.awake);
-        if (event.state.language === 'en' || event.state.language === 'ne') {
-          setVoiceLang(event.state.language);
-        }
-        if (event.state.mode === 'cloud' || event.state.mode === 'local') {
-          setVoiceMode(event.state.mode);
-        }
-      } else if (event.type === 'language_changed') {
-        if (event.language === 'en' || event.language === 'ne') {
-          setVoiceLang(event.language);
-        }
-      } else if (event.type === 'mode_changed') {
-        if (event.mode === 'cloud' || event.mode === 'local') {
-          setVoiceMode(event.mode);
-        }
-      } else if (event.type === 'wake_word') {
-        setVoiceListening(true);
-        voiceAwakeRef.current = true;
-        setVoiceStatus('Wake word heard');
-        if (event.text) setLastHeard(event.text);
-      } else if (event.type === 'status' && event.value) {
-        setVoiceStatus(event.value);
-        if (/wake word|listening|hearing/i.test(event.value)) {
+    const connectSse = () => {
+      if (unsubscribeSse || !active) return;
+      unsubscribeSse = apiVoiceSubscribeEvents((event) => {
+        if (!active) return;
+        if (event.type === 'state' && event.state) {
+          applyVoiceState(event.state);
+        } else if (event.type === 'language_changed') {
+          if (event.language === 'en' || event.language === 'ne') {
+            setVoiceLang(event.language);
+          }
+        } else if (event.type === 'mode_changed') {
+          if (event.mode === 'cloud' || event.mode === 'local') {
+            setVoiceMode(event.mode);
+          }
+        } else if (event.type === 'wake_word') {
           setVoiceListening(true);
-        } else if (/waiting for/i.test(event.value)) {
-          setVoiceListening(false);
-        } else if (/stopped/i.test(event.value)) {
-          setVoiceListening(false);
-          voiceAwakeRef.current = false;
-        }
-      } else if (event.type === 'tool_call' && event.name) {
-        if (VOICE_WRITE_TOOLS.has(event.name)) {
-          const resultObj = event.result as Record<string, unknown> | undefined;
-          const resultOk = !resultObj || resultObj.ok !== false;
-          if (resultOk) {
-            if (event.name === 'record_ledger_entry') {
-              const entryObj = resultObj?.entry as { id?: unknown } | undefined;
-              if (typeof entryObj?.id === 'string' && entryObj.id.startsWith('aastra-tx-')) {
-                pendingVoiceUndoLedgerIdRef.current = entryObj.id;
+          voiceAwakeRef.current = true;
+          setVoiceStatus('Wake word heard');
+          if (event.text) setLastHeard(event.text);
+        } else if (event.type === 'status' && event.value) {
+          setVoiceStatus(event.value);
+          if (/wake word|listening|hearing/i.test(event.value)) {
+            setVoiceListening(true);
+          } else if (/waiting for/i.test(event.value)) {
+            setVoiceListening(false);
+          } else if (/stopped/i.test(event.value)) {
+            setVoiceListening(false);
+            voiceAwakeRef.current = false;
+          }
+        } else if (event.type === 'tool_call' && event.name) {
+          if (VOICE_WRITE_TOOLS.has(event.name)) {
+            const resultObj = event.result as Record<string, unknown> | undefined;
+            const resultOk = !resultObj || resultObj.ok !== false;
+            if (resultOk) {
+              if (event.name === 'record_ledger_entry') {
+                const entryObj = resultObj?.entry as { id?: unknown } | undefined;
+                if (typeof entryObj?.id === 'string' && entryObj.id.startsWith('aastra-tx-')) {
+                  pendingVoiceUndoLedgerIdRef.current = entryObj.id;
+                }
               }
+              loadAllRef.current(true);
             }
-            loadAllRef.current(true);
           }
-        }
-      } else if (event.type === 'turn' && event.text) {
-        const text = event.text.trim();
-        if (!text) return;
-        if (event.role === 'user') {
-          if (!isBareWakePhrase(text)) {
-            setLastHeard(text);
-            setLiveTranscript('');
-            appendRailMessage('user', text);
+        } else if (event.type === 'turn' && event.text) {
+          const text = event.text.trim();
+          if (!text) return;
+          if (event.role === 'user') {
+            if (!isBareWakePhrase(text)) {
+              setLastHeard(text);
+              setLiveTranscript('');
+              appendRailMessage('user', text);
+            }
+          } else if (event.role === 'assistant') {
+            const undoLedgerId = pendingVoiceUndoLedgerIdRef.current;
+            pendingVoiceUndoLedgerIdRef.current = undefined;
+            setCommandResult({
+              intent: 'unknown',
+              userPrompt: '',
+              cleanedPrompt: '',
+              assistantReply: text,
+              spokenText: text,
+              pendingAction: null,
+              wakeWordDetected: voiceAwakeRef.current,
+              dataHighlight: null,
+            });
+            appendRailMessage('assistant', text, undefined, null, undoLedgerId);
           }
-        } else if (event.role === 'assistant') {
-          const undoLedgerId = pendingVoiceUndoLedgerIdRef.current;
-          pendingVoiceUndoLedgerIdRef.current = undefined;
-          setCommandResult({
-            intent: 'unknown',
-            userPrompt: '',
-            cleanedPrompt: '',
-            assistantReply: text,
-            spokenText: text,
-            pendingAction: null,
-            wakeWordDetected: voiceAwakeRef.current,
-            dataHighlight: null,
-          });
-          appendRailMessage('assistant', text, undefined, null, undoLedgerId);
+        } else if (event.type === 'error' && event.message) {
+          setRailError(event.message);
         }
-      } else if (event.type === 'error' && event.message) {
-        setRailError(event.message);
+      });
+    };
+
+    const probeVoiceBridge = () => {
+      void apiVoiceState().then((st) => {
+        if (!active) return;
+        const online = applyVoiceState(st);
+        if (online) {
+          connectSse();
+        }
+      });
+    };
+
+    probeVoiceBridge();
+    const retryTimer = window.setInterval(() => {
+      if (!voiceBridgeOnlineRef.current) {
+        probeVoiceBridge();
       }
-    });
+    }, 3500);
 
     return () => {
       active = false;
-      unsubscribe();
+      window.clearInterval(retryTimer);
+      unsubscribeSse?.();
+      unsubscribeSse = null;
       recognitionRef.current?.stop();
     };
   }, [appendRailMessage]);
@@ -2733,7 +2750,9 @@ export function WorkspacePage({ onSignedOut, onNavigate }: WorkspacePageProps) {
                 {voiceStatus
                   ? voiceStatus
                   : voiceBridgeOnline
-                    ? 'Say “Hey Astra” / “हे आस्त्रा” or tap mic · auto-saves to ledger'
+                    ? voiceMode === 'cloud' && voiceCloudKeySet === false
+                      ? 'Add DEEPGRAM_API_KEY in backend/.env to enable Deepgram Cloud'
+                      : 'Deepgram Voice ready · Say “Hey Astra” / “हे आस्त्रा” or tap mic'
                     : 'Tap mic or type below · auto-saves with 1-click Undo'}
               </p>
 

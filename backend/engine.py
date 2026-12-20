@@ -347,7 +347,7 @@ class AastraEngine:
 
     def get_state(self) -> dict[str, Any]:
         ollama_ok, ollama_detail = self.brain.check_ollama_health()
-        env_file = getattr(config, "ENV_FILE", config.BASE_DIR / ".env")
+        env_file = getattr(config, "ACTIVE_ENV_FILE", getattr(config, "ENV_FILE", config.BASE_DIR / ".env"))
         return {
             "running": self.is_running,
             "awake": self.voice.is_awake,

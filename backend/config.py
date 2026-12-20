@@ -54,6 +54,9 @@ ASSETS_DIR = PROJECT_ROOT / "assets"
 VOICES_DIR = ASSETS_DIR / "voices"
 ENV_FILE = PROJECT_ROOT / ".env"
 BACKEND_ENV_FILE = BACKEND_DIR / ".env"
+ACTIVE_ENV_FILE = (
+    ENV_FILE if ENV_FILE.exists() else (BACKEND_ENV_FILE if BACKEND_ENV_FILE.exists() else ENV_FILE)
+)
 FRONTEND_DIR = PROJECT_ROOT
 
 # Unified Bridge / Server Ports
@@ -169,7 +172,10 @@ VAD_SPEECH_PAD_MS = 350
 # =============================================================================
 # Cloud Main — Deepgram Voice Agent (realtime STT + managed LLM + TTS over one WebSocket)
 # =============================================================================
-DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY", "").strip()
+DEEPGRAM_API_KEY = (
+    os.getenv("DEEPGRAM_API_KEY", "").strip()
+    or os.getenv("AASTRA_DEEPGRAM_API_KEY", "").strip()
+)
 DEEPGRAM_AGENT_URL = os.getenv(
     "DEEPGRAM_AGENT_URL", "wss://agent.deepgram.com/v1/agent/converse"
 ).strip()

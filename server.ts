@@ -13,6 +13,7 @@ import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
 
 dotenv.config();
+dotenv.config({ path: path.resolve(process.cwd(), 'backend', '.env'), override: false });
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -1717,6 +1718,20 @@ app.post('/api/voice/store/ledger', async (req: Request, res: Response) => {
 
     const effectiveQty = inventoryNumericId !== undefined ? Math.max(1, units || 1) : 1;
     const aastraType = mapLedgerCategoryToAastraType(category);
+    const rawPaymentStatus = clampText(
+      req.body?.paymentStatus ?? req.body?.payment_status,
+      16
+    ).toLowerCase();
+    const paymentStatus =
+      aastraType === 'sale' &&
+      partyName &&
+      ['paid', 'udharo', 'partial'].includes(rawPaymentStatus)
+        ? rawPaymentStatus
+        : 'paid';
+    const rawPaidAmount =
+      paymentStatus === 'partial'
+        ? clampNumber(req.body?.paidAmount ?? req.body?.paid_amount, 0.01, amount - 0.01)
+        : null;
     const txRes = await backendFetch(uid, `${AASTRA_BACKEND_URL}/api/transactions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1728,7 +1743,8 @@ app.post('/api/voice/store/ledger', async (req: Request, res: Response) => {
         ...(inventoryNumericId !== undefined
           ? { inventory_id: inventoryNumericId, quantity: effectiveQty }
           : {}),
-        payment_status: 'paid',
+        payment_status: paymentStatus,
+        ...(rawPaidAmount !== null ? { paid_amount: rawPaidAmount } : {}),
         bill_date: billDate,
         category_label: category,
         source,
@@ -2090,6 +2106,7 @@ app.get('/api/voice/events', async (req: Request, res: Response) => {
 // PYTHON AASTRA BACKEND AUTO-START SUPERVISOR (1-Command DX!)
 // ============================================================================
 let pythonBackendProc: ChildProcess | null = null;
+let voiceBridgeProc: ChildProcess | null = null;
 
 async function isPythonBackendHealthy(): Promise<boolean> {
   try {
@@ -2100,6 +2117,41 @@ async function isPythonBackendHealthy(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function isVoiceBridgeHealthy(): Promise<boolean> {
+  try {
+    const res = await fetch(`${VOICE_BACKEND_URL}/health`, {
+      signal: AbortSignal.timeout(1200),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function stopManagedPythonChildren(): void {
+  if (pythonBackendProc && !pythonBackendProc.killed) {
+    pythonBackendProc.kill('SIGTERM');
+  }
+  if (voiceBridgeProc && !voiceBridgeProc.killed) {
+    voiceBridgeProc.kill('SIGTERM');
+  }
+}
+
+let pythonCleanupRegistered = false;
+function registerPythonCleanupHooks(): void {
+  if (pythonCleanupRegistered) return;
+  pythonCleanupRegistered = true;
+  process.once('SIGINT', () => {
+    stopManagedPythonChildren();
+    process.exit(0);
+  });
+  process.once('SIGTERM', () => {
+    stopManagedPythonChildren();
+    process.exit(0);
+  });
+  process.once('exit', stopManagedPythonChildren);
 }
 
 async function ensurePythonBackendRunning(): Promise<void> {
@@ -2158,20 +2210,7 @@ async function ensurePythonBackendRunning(): Promise<void> {
     }
   });
 
-  const stopChild = () => {
-    if (pythonBackendProc && !pythonBackendProc.killed) {
-      pythonBackendProc.kill('SIGTERM');
-    }
-  };
-  process.once('SIGINT', () => {
-    stopChild();
-    process.exit(0);
-  });
-  process.once('SIGTERM', () => {
-    stopChild();
-    process.exit(0);
-  });
-  process.once('exit', stopChild);
+  registerPythonCleanupHooks();
 
   for (let attempt = 0; attempt < 25; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 400));
@@ -2183,11 +2222,88 @@ async function ensurePythonBackendRunning(): Promise<void> {
   console.warn(`[aastra] Python backend did not become healthy in time; website will keep retrying on requests.`);
 }
 
+async function ensureVoiceBridgeRunning(): Promise<void> {
+  if (process.env.AASTRA_AUTO_START_VOICE === 'false') {
+    return;
+  }
+  if (await isVoiceBridgeHealthy()) {
+    console.log(`[aastra] Python voice bridge already running at ${VOICE_BACKEND_URL}`);
+    return;
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(VOICE_BACKEND_URL);
+  } catch {
+    return;
+  }
+  if (!['127.0.0.1', 'localhost'].includes(parsedUrl.hostname)) {
+    return;
+  }
+
+  const backendDir = path.resolve(process.cwd(), 'backend');
+  const voiceServerPy = path.join(backendDir, 'server.py');
+  if (!fs.existsSync(voiceServerPy)) {
+    return;
+  }
+
+  const voicePort = parsedUrl.port || '8765';
+  const venvPyUnix = path.join(backendDir, '.venv', 'bin', 'python');
+  const venvPyWin = path.join(backendDir, '.venv', 'Scripts', 'python.exe');
+  const pyCmd = fs.existsSync(venvPyUnix)
+    ? venvPyUnix
+    : fs.existsSync(venvPyWin)
+      ? venvPyWin
+      : 'python3';
+
+  console.log(`[aastra] Auto-starting Python voice bridge (Deepgram) on port ${voicePort}...`);
+  const child = spawn(pyCmd, ['-m', 'backend.server'], {
+    cwd: process.cwd(),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      AASTRA_BACKEND_HOST: parsedUrl.hostname,
+      AASTRA_BACKEND_PORT: voicePort,
+      AASTRA_FRONTEND_URL: `http://127.0.0.1:${PORT}`,
+    },
+  });
+  voiceBridgeProc = child;
+
+  child.stdout?.on('data', (chunk: Buffer) => {
+    const text = chunk.toString().trim();
+    if (text) console.log(`[aastra-voice] ${text}`);
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    const text = chunk.toString().trim();
+    if (text) console.log(`[aastra-voice] ${text}`);
+  });
+  child.on('exit', (code) => {
+    if (voiceBridgeProc === child) {
+      voiceBridgeProc = null;
+    }
+    if (code !== null && code !== 0) {
+      console.warn(`[aastra-voice] Voice bridge exited with code ${code}`);
+    }
+  });
+
+  registerPythonCleanupHooks();
+
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    if (await isVoiceBridgeHealthy()) {
+      console.log(`[aastra] Python voice bridge is live at ${VOICE_BACKEND_URL}`);
+      return;
+    }
+  }
+  console.warn(`[aastra] Python voice bridge did not become healthy in time; frontend will keep retrying.`);
+}
+
 // ============================================================================
 // SERVER BOOTSTRAP (Vite Middleware in Dev, Static `dist/` in Production)
 // ============================================================================
 async function startServer() {
   await ensurePythonBackendRunning();
+  await ensureVoiceBridgeRunning();
   const server = createServer(app);
 
   if (!IS_PROD) {
